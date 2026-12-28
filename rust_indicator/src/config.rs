@@ -301,6 +301,7 @@ trait ConfigNum {
 }
 
 impl ConfigNum for u64 {}
+impl ConfigNum for i32 {}
 
 impl ConfigNum for f32 {
     fn is_valid(&self) -> bool {
