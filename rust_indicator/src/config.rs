@@ -917,7 +917,7 @@ mod tests {
         poll.insert("state_interval_ms".to_string(), "200".to_string());
         user.insert("poll".to_string(), poll);
         let (merged, missing) = merge_template(&user, &HashMap::new(), Lang::Zh);
-        assert_eq!(missing, 22);
+        assert_eq!(missing, 25);
         assert!(merged.contains("state_interval_ms = 200"));
         assert!(merged.contains("caps = \"#a0a0a0dd\""));
         assert!(merged.contains("en = \"#0077ffdd\""));
@@ -946,7 +946,7 @@ mod tests {
         );
         let user = HashMap::new();
         let (merged, missing) = merge_template(&user, &raw_dyn, Lang::Zh);
-        assert_eq!(missing, 18);
+        assert_eq!(missing, 21);
         assert!(merged.contains("# en = \"#0077ffdd\""));
         assert!(merged.contains("fr = \"#336699dd\""));
         assert!(!merged.contains("\nen = \"#0077ffdd\""));
@@ -1085,7 +1085,7 @@ mod tests {
             .split("[caret_methods]")
             .nth(1)
             .unwrap()
-            .split("[autoswitch]")
+            .split("[text_popup]")
             .next()
             .unwrap();
         let method_keys: Vec<&str> = methods_block
@@ -1175,11 +1175,13 @@ mod tests {
 
     #[test]
     fn test_float_parse_and_serialize() {
-        let toml = "[caret]\nsize = 5.5\noffset_x = -1.25\noffset_y = 0.5\n";
+        let toml = "[caret]\nsize = 5.5\noffset_x = -1.25\noffset_y = 0.5\n[text_popup]\noffset_x = -4096\noffset_y = 4096\n";
         let (cfg, repaired) = parse_and_repair(toml);
         assert_eq!(cfg.caret.size, 5.5);
         assert_eq!(cfg.caret.offset_x, -1.25);
         assert_eq!(cfg.caret.offset_y, 0.5);
+        assert_eq!(cfg.text_popup.offset_x, -4096);
+        assert_eq!(cfg.text_popup.offset_y, 4096);
         assert!(repaired.is_some());
 
         let out = serialize_config(&cfg);
@@ -1191,8 +1193,9 @@ mod tests {
         assert!(!out.contains("1.20000005"));
 
         // 超界与非有限值均应回退默认
-        let invalid = "[caret]\nsize = 0.9\noffset_x = -4096.5\noffset_y = -inf\n";
+        let invalid = "[caret]\nsize = 0.9\noffset_x = -4096.5\noffset_y = -inf\n[text_popup]\noffset_x = -4097\noffset_y = 4097\n";
         let (reverted, _) = parse_and_repair(invalid);
         assert_eq!(reverted.caret, Config::default().caret);
+        assert_eq!(reverted.text_popup, Config::default().text_popup);
     }
 }
