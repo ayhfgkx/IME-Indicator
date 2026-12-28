@@ -1,4 +1,4 @@
-//! 双路实时交互舞台：顶部语言胶囊切换 + 左右半区独立裁切 2x 放大预览与相对拖拽偏移
+//! 文本 caret 交互预览：顶部语言切换、彩点预览与相对拖拽偏移
 
 use std::collections::HashMap;
 
@@ -22,14 +22,13 @@ const DISABLED_ALPHA: f32 = 0.35;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StageDrag {
     pub caret: bool,
-    pub mouse: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 enum DragSession {
     #[default]
     Idle,
-    /// 在禁用半区按下后锁定本次手势，避免拖过中线劫持另一半区
+    /// 在禁用的预览区按下后锁定本次手势，避免拖动期间误改偏移
     Blocked,
     Active {
         last_pos: (f32, f32),
@@ -38,12 +37,14 @@ enum DragSession {
     },
 }
 
-struct HalfView<'a> {
+struct CaretPreview<'a> {
     title: &'a str,
     enabled: bool,
     offset: (f32, f32),
     size: f32,
     active_color: Option<Color>,
+    popup_offset: (i32, i32),
+    popup_label: &'a str,
 }
 
 /// 汇总实际存在的状态键（colors ∪ 缓存，含已暂时停用但仍在缓存中的键）：
@@ -89,12 +90,19 @@ pub fn render(
     render_lang_capsules(ui, draft, preview_lang, &lang_keys, strings);
 
     let active_color = draft.colors.get(preview_lang.as_str()).copied().map(argb_to_cpui);
+    let popup_label = match preview_lang.as_str() {
+        "caps" => "A",
+        "zh" => "中",
+        "en" => "英",
+        "ja" => "日",
+        "ko" => "한",
+        other => other,
+    };
     let caret_cfg = draft.caret.clone();
-    let mouse_cfg = draft.mouse.clone();
     let t = ui.theme();
     let stage_bg = t.muted.mix(t.surface, 0.45);
 
-    let (caret_resp, mouse_resp) = ui
+    let caret_resp = ui
         .row()
         .w_fill()
         .p(1)
@@ -103,63 +111,34 @@ pub fn render(
         .rounded_lg()
         .overflow_hidden()
         .children(|ui| {
-            let caret_resp = ui
-                .column()
+            ui.column()
                 .w_fill()
                 .h(STAGE_HEIGHT)
                 .overflow_hidden()
                 .children(|ui| {
                     ui.canvas(Sizing::FILL, STAGE_HEIGHT).paint(|p| {
-                        let view = HalfView {
+                        let view = CaretPreview {
                             title: strings.card_caret,
                             enabled: caret_cfg.enable,
                             offset: (caret_cfg.offset_x, caret_cfg.offset_y),
                             size: caret_cfg.size,
                             active_color,
+                            popup_offset: (draft.text_popup.offset_x, draft.text_popup.offset_y),
+                            popup_label,
                         };
-                        paint_half_shell(p, &view, paint_caret_subject);
+                        paint_caret_preview(p, &view, paint_caret_subject);
                     })
-                });
-
-            ui.column().w(1).h(STAGE_HEIGHT).bg(t.border);
-
-            let mouse_resp = ui
-                .column()
-                .w_fill()
-                .h(STAGE_HEIGHT)
-                .overflow_hidden()
-                .children(|ui| {
-                    ui.canvas(Sizing::FILL, STAGE_HEIGHT).paint(|p| {
-                        let view = HalfView {
-                            title: strings.card_mouse,
-                            enabled: mouse_cfg.enable,
-                            offset: (mouse_cfg.offset_x, mouse_cfg.offset_y),
-                            size: mouse_cfg.size,
-                            active_color,
-                        };
-                        paint_half_shell(p, &view, paint_mouse_subject);
-                    })
-                });
-
-            (caret_resp, mouse_resp)
+                })
         });
 
     StageDrag {
-        caret: handle_half_drag(
+        caret: handle_caret_drag(
             ui,
             &caret_resp,
             draft.caret.enable,
             &mut draft.caret.offset_x,
             &mut draft.caret.offset_y,
             "stage_drag_caret",
-        ),
-        mouse: handle_half_drag(
-            ui,
-            &mouse_resp,
-            draft.mouse.enable,
-            &mut draft.mouse.offset_x,
-            &mut draft.mouse.offset_y,
-            "stage_drag_mouse",
         ),
     }
 }
@@ -218,9 +197,9 @@ fn render_lang_capsules(
     });
 }
 
-fn paint_half_shell(
+fn paint_caret_preview(
     p: &mut Painter<'_>,
-    view: &HalfView<'_>,
+    view: &CaretPreview<'_>,
     draw_subject: fn(&mut Painter<'_>, Rect, f32) -> (f32, f32),
 ) {
     let (w, h) = p.size();
@@ -239,6 +218,29 @@ fn paint_half_shell(
     let cx = ax + view.offset.0 * PREVIEW_SCALE;
     let cy = ay + view.offset.1 * PREVIEW_SCALE;
     paint_indicator_dot(p, (cx, cy), view.size, view.active_color, fade);
+    let popup = Rect::new(
+        cx + view.popup_offset.0 as f32,
+        cy + view.popup_offset.1 as f32,
+        36.0,
+        28.0,
+    );
+    p.rounded(popup, 8.0, Color::hex(0x252A31).alpha(fade));
+    let popup_font = Font::ui(14.0);
+    let popup_width = p.measure(popup_font, view.popup_label);
+    let popup_color = if view.popup_label == "A" {
+        Color::hex(0xF2B84B)
+    } else {
+        Color::hex(0xFAF8F7)
+    };
+    p.text(
+        popup_font,
+        (
+            popup.x + (popup.w - popup_width) * 0.5,
+            popup.y + (popup.h - 14.0) * 0.5 - 1.0,
+        ),
+        view.popup_label,
+        popup_color.alpha(fade),
+    );
 
     paint_offset_badge(p, view.offset, w - 12.0, h - 22.0, label_color);
 }
@@ -284,18 +286,6 @@ fn paint_caret_subject(p: &mut Painter<'_>, area: Rect, fade: f32) -> (f32, f32)
     (caret_x, caret_bot)
 }
 
-fn paint_mouse_subject(p: &mut Painter<'_>, area: Rect, fade: f32) -> (f32, f32) {
-    let t = *p.theme();
-    let mx = (area.w * 0.5).round();
-    let my = (area.h * 0.5 - 2.0).round();
-    let beam_col = t.foreground.alpha(t.foreground.a * fade);
-    p.line((mx - 5.0, my - 15.0), (mx + 5.0, my - 15.0), 2.0, beam_col);
-    p.line((mx, my - 15.0), (mx, my + 15.0), 2.0, beam_col);
-    p.line((mx - 5.0, my + 15.0), (mx + 5.0, my + 15.0), 2.0, beam_col);
-    // 与运行时的 I-Beam 锚点对齐：锚点在图形可见底边中心，而非热点中心
-    (mx, my + 16.0)
-}
-
 fn paint_indicator_dot(
     p: &mut Painter<'_>,
     center: (f32, f32),
@@ -330,7 +320,7 @@ fn paint_offset_badge(
     p.text(font, (right_edge - tw, top_y), &text, color);
 }
 
-fn handle_half_drag(
+fn handle_caret_drag(
     ui: &mut Ui<'_>,
     resp: &Response,
     enabled: bool,

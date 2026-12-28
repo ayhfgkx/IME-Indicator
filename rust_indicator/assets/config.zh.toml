@@ -7,7 +7,7 @@ enable = true
 language = "auto"      # 界面语言: auto(跟随系统) / zh / en / ja / ko（重启生效）
 
 [colors]
-# 光标与鼠标共用的状态颜色（#RRGGBBAA）；未配置、注释掉或设为 "off" 的状态不显示
+# 状态颜色（#RRGGBBAA）；未配置、注释掉或设为 "off" 的状态不显示
 # caps 大写锁定（高优，开启时覆盖语言颜色）
 # 常用语言码: en 英 | zh 中 | ja 日 | ko 韩 | fr 法 | de 德 | es 西 | ru 俄 | pt 葡 | it 意
 caps = "#a0a0a0dd"
@@ -17,14 +17,6 @@ ja = "#E91E63dd"
 ko = "#00C48Cdd"
 # fr = "#8B5CF6dd"
 # de = "#E6A800dd"
-
-[mouse]
-# size 与 offset 为 96 DPI 逻辑像素，实际显示按所在屏幕的缩放比例自动放大
-enable = true
-size = 5
-offset_x = 0
-offset_y = 3
-target_cursors = [32513, 32512]
 
 [caret]
 # size 与 offset 为 96 DPI 逻辑像素，实际显示按所在屏幕的缩放比例自动放大
@@ -44,6 +36,13 @@ track_interval_ms = 50
 # default 为全局默认；其余键按 exe 文件名（大小写不敏感）覆盖默认顺序
 default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
 "winword.exe" = ["uia_selection", "uia_empty_edit"]
+
+[text_popup]
+# 文字浮窗相对 caret 的逻辑像素偏移（按 96 DPI）
+offset_x = 8
+offset_y = -48
+# 显示时长（毫秒）
+duration_ms = 900
 
 [autoswitch]
 enable = true          # 自动切换初始开关（运行时可用托盘菜单切换）

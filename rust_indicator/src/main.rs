@@ -3,9 +3,7 @@
 mod autostart;
 mod caret_detector;
 mod config;
-mod cursor_detector;
 mod dpi;
-mod frame_pacer;
 mod gui;
 mod i18n;
 mod idle_wake;
@@ -19,26 +17,25 @@ mod tray;
 mod updater;
 mod win_ctx;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use log::debug;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, POINT};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetCursorPos, LoadIconW, HICON, IDI_APPLICATION,
+    DestroyIcon, LoadIconW, HICON, IDI_APPLICATION,
 };
 
 use caret_detector::{CaretDetector, CaretPos, DetectionSource};
 use config::SwitchMethod;
-use cursor_detector::CursorDetector;
 use idle_wake::{ActivityMonitor, WaitOutcome};
 use ime_detector::{ImeDetector, LangCode};
 use ime_switcher::AutoSwitcher;
@@ -82,26 +79,15 @@ fn main() {
     i18n::set_lang(&cfg.tray.language);
     let _gdiplus = GdiplusGuard::init();
     set_dpi_awareness();
-    // I-Beam 位图底部中心相对热点的偏移：所有光标样式共用的固定基准，线程启动前算一次
-    let mouse_anchor = cursor_detector::ibeam_anchor();
-
-    // 3. 启动活动监听器、跟随线程与检测线程（必须隔离：跨进程 UIA COM 阻塞不得冻住鼠标跟随）
+    // 3. 启动活动监听器与检测线程：保留 Raw Input 左键松开安全闸门用于自动切换
     let monitor = Arc::new(ActivityMonitor::new());
     let auto_switch = Arc::new(AtomicBool::new(cfg.autoswitch.enable));
     let shared = Arc::new(SharedState {
         running: AtomicBool::new(true),
         auto_switch: auto_switch.clone(),
-        color: AtomicU32::new(0),
-        mouse_on_target: AtomicBool::new(false),
         foreground_elevated: AtomicBool::new(false),
     });
 
-    // 鼠标跟随线程常驻启动：`[mouse] enable` 支持热更新，禁用态由线程自身降级休眠
-    let mouse_thread = {
-        let s = shared.clone();
-        let m = monitor.clone();
-        thread::spawn(move || run_mouse_follower(s, m, mouse_anchor))
-    };
     let detector_thread = {
         let s = shared.clone();
         let m = monitor.clone();
@@ -118,7 +104,6 @@ fn main() {
     let auto_switch_ipc = auto_switch.clone();
     let tray_enable = Arc::new(AtomicBool::new(cfg.tray.enable));
     let tray_enable_ipc = tray_enable.clone();
-    let monitor_ipc = monitor.clone();
     let actions = TrayActions {
         auto_switch,
         tray_enable,
@@ -135,7 +120,6 @@ fn main() {
                         commit,
                         &auto_switch_ipc,
                         &tray_enable_ipc,
-                        &monitor_ipc,
                     );
                     true
                 }
@@ -143,7 +127,7 @@ fn main() {
             },
             ipc::IpcCommand::ReloadDisk => {
                 let commit = config::reload_from_disk();
-                sync_runtime_on_commit(commit, &auto_switch_ipc, &tray_enable_ipc, &monitor_ipc);
+                sync_runtime_on_commit(commit, &auto_switch_ipc, &tray_enable_ipc);
                 true
             }
             ipc::IpcCommand::RestartHost => false,
@@ -165,7 +149,6 @@ fn main() {
     shared.running.store(false, Ordering::SeqCst);
     monitor.shutdown();
     let _ = detector_thread.join();
-    let _ = mouse_thread.join();
     let _ = show_settings_thread.join();
 }
 
@@ -220,12 +203,11 @@ fn toggle_autostart_ui() -> Result<(), String> {
         .map_err(|err| i18n::autostart_error_message(&err))
 }
 
-/// 配置提交后联动刷新运行期日志级别、界面语言、托盘开关及自动切换开关，并唤醒跟随线程应用新样式
+/// 配置提交后联动刷新运行期日志级别、界面语言、托盘开关及自动切换开关
 fn sync_runtime_on_commit(
     commit: config::ConfigCommit,
     auto_switch: &AtomicBool,
     tray_enable: &AtomicBool,
-    monitor: &ActivityMonitor,
 ) {
     if !commit.changed {
         return;
@@ -238,17 +220,12 @@ fn sync_runtime_on_commit(
     if commit.current.tray.enable != commit.prev.tray.enable {
         tray_enable.store(commit.current.tray.enable, Ordering::SeqCst);
     }
-    monitor.notify_follower();
 }
 
-/// 线程间共享状态（主线程托盘 / 检测线程 / 跟随线程）
+/// 线程间共享状态（主线程托盘 / 检测线程）
 struct SharedState {
     running: AtomicBool,
     auto_switch: Arc<AtomicBool>,
-    /// 当前语言在 [colors] 配置的 ARGB 颜色；0 = 未配置（指示器隐藏）
-    color: AtomicU32,
-    /// 鼠标是否悬在目标光标上（可见性 = 本值 && color != 0，由跟随线程判定）
-    mouse_on_target: AtomicBool,
     /// 前台是否为高权限/受保护窗口（UIPI 会拦截低权限全局钩子事件，此时暂停事件休眠保持活跃轮询）
     foreground_elevated: AtomicBool,
 }
@@ -278,124 +255,20 @@ impl ConfigWatcher {
     }
 }
 
-/// 鼠标跟随线程：输入事件驱动唤醒 + 按显示刷新帧节拍合并更新。
-/// 一帧最多渲染一次；高频输入在等帧期间只在事件上留信号，下一帧统一读取最新光标位置。
-fn run_mouse_follower(
-    shared: Arc<SharedState>,
-    monitor: Arc<ActivityMonitor>,
-    anchor: (i32, i32),
-) {
-    let mut watcher = ConfigWatcher::new();
-    let mut overlay = IndicatorOverlay::new(
-        "Mouse",
-        watcher.cfg.mouse.size,
-        watcher.cfg.mouse.offset_x,
-        watcher.cfg.mouse.offset_y,
-    );
-    let frame = frame_pacer::frame_interval();
-    let timer = frame_pacer::HighResolutionTimer::new();
-    let mut schedule = frame_pacer::FrameSchedule::new(frame);
-    // vblank 相位对齐（实验）：不可用或被 `IME_VSYNC_ALIGN=0` 禁用时整体走固定帧节拍
-    let mut vblank = frame_pacer::VBlankClock::new();
-    let mut vsync_target: Option<u64> = None;
-    if vblank.is_enabled() {
-        debug!("[mouse] 节拍模式=vsync margin={}us", vblank.margin_us());
-    } else {
-        debug!("[mouse] 节拍模式=固定帧节拍（DWM 时序不可用或已禁用对齐）");
-    }
-    let mut dirty = true;
-
-    while shared.running.load(Ordering::SeqCst) {
-        if watcher.refresh() {
-            overlay.update_style(
-                watcher.cfg.mouse.size,
-                watcher.cfg.mouse.offset_x,
-                watcher.cfg.mouse.offset_y,
-            );
-            dirty = true;
-        }
-        let color = shared.color.load(Ordering::SeqCst);
-        let active = watcher.cfg.mouse.enable
-            && shared.mouse_on_target.load(Ordering::SeqCst)
-            && color != 0;
-        // 只有活跃时才需要普通输入唤醒；隐藏/非活跃时只等状态变化、配置提交或退出
-        monitor.set_follower_active(active);
-        overlay.set_visible(active);
-        // UIPI 会拦截低权限全局钩子，提权窗口下的 Raw Input 事件不可靠，保持按帧节拍轮询
-        let elevated = shared.foreground_elevated.load(Ordering::Relaxed);
-
-        if active && (dirty || elevated) {
-            if vblank.is_enabled() {
-                // 本帧目标尚未到点：睡到 vblank 前 margin，再回循环顶部重新评估状态
-                if let Some(target) = vsync_target {
-                    let now_ticks = vblank.qpc_now();
-                    if target > now_ticks {
-                        vblank.wait_until(&timer, target);
-                        continue;
-                    }
-                }
-            } else if let Some(deadline) = schedule.deadline() {
-                let now = Instant::now();
-                if deadline > now {
-                    timer.wait(deadline - now);
-                    continue;
-                }
-            }
-            let mut pt = POINT::default();
-            let at = if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                let at = Instant::now();
-                overlay.update(pt.x + anchor.0, pt.y + anchor.1, color, 0);
-                at
-            } else {
-                // 采样失败也要推进节拍，避免在同一 deadline 上死循环重试
-                Instant::now()
-            };
-            overlay.pump_messages();
-            if vblank.is_enabled() {
-                let now_ticks = vblank.qpc_now();
-                vsync_target = vblank.next_target(now_ticks);
-                if vsync_target.is_none() {
-                    // DWM 运行期变得不可用：本帧起无缝切回固定帧节拍
-                    schedule.rendered(at);
-                }
-            } else {
-                schedule.rendered(at);
-            }
-            dirty = false;
-            continue;
-        }
-
-        overlay.pump_messages();
-        // 隐藏/非活跃时重置节拍，避免恢复显示后沿用旧节拍
-        if !active {
-            schedule.reset();
-            vsync_target = None;
-        }
-        // 可见静止时按保活重绘剩余时间设超时，隐藏/非活跃时彻底挂起等事件
-        let timeout = if active {
-            overlay.idle_wait_timeout_ms()
-        } else {
-            INFINITE
-        };
-        match monitor.wait_follower(timeout) {
-            WaitOutcome::Shutdown => break,
-            WaitOutcome::TimedOut => overlay.refresh_if_needed(),
-            WaitOutcome::Woken => dirty = true,
-        }
-    }
-}
-
-/// 检测线程状态容器：协调单拍前台快照、语言/光标探测、自动切换与悬浮窗同步
+/// 检测线程状态容器：协调前台快照、语言探测、自动切换与文本 caret 悬浮窗
 struct DetectorWorker {
     shared: Arc<SharedState>,
     monitor: Arc<ActivityMonitor>,
     watcher: ConfigWatcher,
     caret_detector: CaretDetector,
-    cursor_detector: CursorDetector,
     caret_overlay: IndicatorOverlay,
+    popup_overlay: IndicatorOverlay,
+    popup_signature: Option<(isize, String)>,
+    popup_deadline: Option<Instant>,
     ime_detector: ImeDetector,
     switcher: AutoSwitcher,
     color: u32,
+    current_lang: LangCode,
     fresh_caret_pos: Option<CaretPos>,
     last_log: (DetectionSource, Option<(i32, i32)>, bool, LangCode, String),
 }
@@ -409,17 +282,25 @@ impl DetectorWorker {
             watcher.cfg.caret.offset_x,
             watcher.cfg.caret.offset_y,
         );
-        let cursor_detector = CursorDetector::new(&watcher.cfg.mouse.target_cursors);
+        let popup_overlay = IndicatorOverlay::new(
+            "TextPopup",
+            1.0,
+            watcher.cfg.text_popup.offset_x as f32,
+            watcher.cfg.text_popup.offset_y as f32,
+        );
         Self {
             shared,
             monitor,
             watcher,
             caret_detector: CaretDetector::new(exe_dir()),
-            cursor_detector,
             caret_overlay,
+            popup_overlay,
+            popup_signature: None,
+            popup_deadline: None,
             ime_detector: ImeDetector::new(),
             switcher: AutoSwitcher::new(),
             color: 0,
+            current_lang: LangCode::EN,
             fresh_caret_pos: None,
             last_log: (
                 DetectionSource::None,
@@ -431,7 +312,7 @@ impl DetectorWorker {
         }
     }
 
-    /// 检查配置版本号并在变更时热刷新悬浮窗样式与光标检测目标
+    /// 检查配置版本号并在变更时热刷新 caret 悬浮窗样式
     fn sync_config(&mut self) {
         if !self.watcher.refresh() {
             return;
@@ -439,18 +320,17 @@ impl DetectorWorker {
         let cfg = &self.watcher.cfg;
         self.caret_overlay
             .update_style(cfg.caret.size, cfg.caret.offset_x, cfg.caret.offset_y);
-        self.cursor_detector
-            .update_targets(&cfg.mouse.target_cursors);
-        self.monitor.notify_follower();
+        self.popup_overlay.update_style(
+            1.0,
+            cfg.text_popup.offset_x as f32,
+            cfg.text_popup.offset_y as f32,
+        );
     }
 
-    /// A 段（100ms）：采一次前台快照喂给各子系统，更新语言色、自动切换、悬浮窗显隐与鼠标形状
+    /// A 段（100ms）：更新语言状态、自动切换与 caret 悬浮窗显隐
     fn tick_state(&mut self) {
         let cfg = &self.watcher.cfg;
         let snap = ForegroundSnapshot::capture();
-        let old_color = self.shared.color.load(Ordering::SeqCst);
-        let old_on_target = self.shared.mouse_on_target.load(Ordering::SeqCst);
-
         let elevated = snap.as_ref().is_some_and(|s| s.elevated);
         let elevated_changed = self
             .shared
@@ -466,10 +346,8 @@ impl DetectorWorker {
         }
 
         let lang = self.ime_detector.detect(snap.as_ref());
+        self.current_lang = lang;
         self.color = resolve_color(cfg, lang);
-        // 先发布颜色，跟随线程不必等后续跨进程 UIA COM 返回
-        self.shared.color.store(self.color, Ordering::SeqCst);
-
         let exe = snap.as_ref().and_then(|s| s.exe.as_deref()).unwrap_or("");
         let auto = self.shared.auto_switch.load(Ordering::SeqCst);
         // 按键翻转方式对应的发送动作；IME 消息方式为 None
@@ -535,25 +413,61 @@ impl DetectorWorker {
                 } else {
                     LangCode::EN
                 };
+                self.current_lang = lang;
                 self.color = resolve_color(cfg, lang);
-                self.shared.color.store(self.color, Ordering::SeqCst);
             }
         }
 
         let should_caret = cfg.caret.enable && editable_pos.is_some() && self.color != 0;
         self.caret_overlay.set_visible(should_caret);
 
-        let target_cursor = self.cursor_detector.should_show_indicator();
-        self.shared
-            .mouse_on_target
-            .store(target_cursor, Ordering::SeqCst);
-
-        // 只在对外可见状态实际变化时唤醒跟随线程，避免 100ms 节拍无条件 SetEvent
-        if elevated_changed
-            || target_cursor != old_on_target
-            || self.shared.color.load(Ordering::SeqCst) != old_color
-        {
-            self.monitor.notify_follower();
+        // Keep the probe's focus HWND even on a brief position miss: movement/blink gaps in the same
+        // input control must not clear the popup signature and cause a duplicate trigger.
+        let popup_focus = if cfg.caret.enable {
+            probe
+                .as_ref()
+                .filter(|p| !p.readonly_doc)
+                .and_then(|p| p.focus_hwnd)
+        } else {
+            None
+        };
+        if let Some(focus) = popup_focus {
+            let lang = self.current_lang.as_str();
+            let label = if caps_lock_on() {
+                "A"
+            } else {
+                match lang {
+                    "zh" => "中",
+                    "ja" => "日",
+                    "ko" => "한",
+                    "en" => "英",
+                    _ => lang,
+                }
+            };
+            let signature = (focus.0 as isize, label.to_string());
+            if self.popup_signature.as_ref().is_some_and(|(hwnd, _)| *hwnd != signature.0) {
+                self.popup_overlay.set_visible(false);
+                self.popup_deadline = None;
+                self.popup_signature = None;
+            }
+            if let Some((x, y, h)) = editable_pos {
+                if popup_signature_changed(self.popup_signature.as_ref(), signature.0, &signature.1) {
+                    self.popup_signature = Some(signature.clone());
+                    self.popup_deadline = Some(Instant::now() + Duration::from_millis(cfg.text_popup.duration_ms));
+                }
+                if self.popup_deadline.is_some_and(|deadline| Instant::now() < deadline) {
+                    self.popup_overlay.update_text(&signature.1, x, y, h);
+                    self.popup_overlay.set_visible(true);
+                } else {
+                    self.popup_overlay.set_visible(false);
+                }
+            } else {
+                self.popup_overlay.set_visible(false);
+            }
+        } else {
+            self.popup_signature = None;
+            self.popup_deadline = None;
+            self.popup_overlay.set_visible(false);
         }
 
         self.fresh_caret_pos = if cfg.caret.enable { editable_pos } else { None };
@@ -561,7 +475,8 @@ impl DetectorWorker {
 
     /// B 段（50ms）：复用 A 段同拍结果或按需补探光标位置，驱动悬浮窗渲染与消息排空
     fn tick_caret(&mut self) {
-        if self.caret_overlay.is_visible() {
+        let popup_active = self.popup_signature.is_some() && self.popup_deadline.is_some_and(|d| Instant::now() < d);
+        if self.caret_overlay.is_visible() || popup_active {
             let pos = self.fresh_caret_pos.take().or_else(|| {
                 let snap = ForegroundSnapshot::capture();
                 let (methods, ime_comp_allowed) = caret_probe_args(&self.watcher.cfg, snap.as_ref());
@@ -578,10 +493,24 @@ impl DetectorWorker {
                 pos
             });
             if let Some((x, y, h)) = pos {
-                self.caret_overlay.update(x, y, self.color, h);
+                if self.caret_overlay.is_visible() { self.caret_overlay.update(x, y, self.color, h); }
+                if let Some((_, label)) = self.popup_signature.as_ref()
+                    && self.popup_deadline.is_some_and(|d| Instant::now() < d)
+                {
+                    self.popup_overlay.update_text(label, x, y, h);
+                    self.popup_overlay.set_visible(true);
+                }
+            } else if self.popup_signature.is_some() {
+                // A short position miss hides the popup but keeps the same-input signature.
+                self.popup_overlay.set_visible(false);
             }
         }
+        if self.popup_deadline.is_some_and(|d| Instant::now() >= d) {
+            self.popup_deadline = None;
+            self.popup_overlay.set_visible(false);
+        }
         self.caret_overlay.pump_messages();
+        self.popup_overlay.pump_messages();
     }
 }
 
@@ -611,7 +540,11 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
         if !shared.foreground_elevated.load(Ordering::Relaxed)
             && monitor.is_idle(IDLE_THRESHOLD_MS)
         {
-            let timeout = worker.caret_overlay.idle_wait_timeout_ms();
+            let mut timeout = worker.caret_overlay.idle_wait_timeout_ms();
+            if let Some(deadline) = worker.popup_deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now()).as_millis();
+                timeout = timeout.min(u32::try_from(remaining).unwrap_or(u32::MAX).max(1));
+            }
             match monitor.wait_detector(IDLE_THRESHOLD_MS, timeout) {
                 WaitOutcome::Shutdown => break,
                 WaitOutcome::Woken => {
@@ -621,6 +554,11 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
                 }
                 WaitOutcome::TimedOut => {
                     worker.caret_overlay.refresh_if_needed();
+                    if worker.popup_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        worker.popup_deadline = None;
+                        worker.popup_overlay.set_visible(false);
+                    }
+                    worker.popup_overlay.pump_messages();
                     continue;
                 }
             }
@@ -659,9 +597,34 @@ fn resolve_color(cfg: &config::Config, lang: LangCode) -> u32 {
         .unwrap_or(0)
 }
 
+/// Popup signature intentionally excludes caret coordinates: caret movement repositions, not retriggers.
+fn popup_signature_changed(
+    current: Option<&(isize, String)>,
+    focus_hwnd: isize,
+    label: &str,
+) -> bool {
+    !current.is_some_and(|(current_hwnd, current_label)| {
+        *current_hwnd == focus_hwnd && current_label == label
+    })
+}
+
 /// 设置高 DPI 感知（Per-Monitor V2，Win10 1703+）
 fn set_dpi_awareness() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+#[cfg(test)]
+mod popup_signature_tests {
+    use super::popup_signature_changed;
+
+    #[test]
+    fn popup_retriggers_only_for_focus_or_status_change() {
+        let current = (100isize, "中".to_string());
+        assert!(!popup_signature_changed(Some(&current), 100, "中"));
+        assert!(popup_signature_changed(Some(&current), 100, "英"));
+        assert!(popup_signature_changed(Some(&current), 101, "中"));
+        assert!(popup_signature_changed(None, 100, "中"));
     }
 }

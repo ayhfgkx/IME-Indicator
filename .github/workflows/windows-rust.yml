@@ -1,0 +1,34 @@
+name: Windows Rust CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout pinned cpui
+        uses: actions/checkout@v4
+        with:
+          repository: DEEIX-AI/cpui
+          ref: 8944efe91a4b83e30a1c631d2a8bcd059ea4195c
+          path: cpui
+
+      - name: Test
+        working-directory: rust_indicator
+        run: cargo test
+
+      - name: Build release
+        working-directory: rust_indicator
+        run: cargo build --release
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: IME-Indicator-windows-x64
+          path: rust_indicator/target/release/IME-Indicator.exe
+          if-no-files-found: error

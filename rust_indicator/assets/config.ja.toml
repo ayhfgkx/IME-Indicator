@@ -7,7 +7,7 @@ enable = true
 language = "auto"      # 表示言語: auto(システム) / zh / en / ja / ko（再起動後に反映）
 
 [colors]
-# キャレット・マウス共通の色設定（#RRGGBBAA）。未設定・コメントアウト・"off" で非表示
+# 状態色（#RRGGBBAA）。未設定・コメントアウト・"off" で非表示
 # caps = CapsLock（最優先、言語色を上書き）
 # 主な言語コード: en 英 | zh 中 | ja 日 | ko 韓 | fr 仏 | de 独 | es 西 | ru 露 | pt 葡 | it 伊
 caps = "#a0a0a0dd"
@@ -17,14 +17,6 @@ ja = "#E91E63dd"
 ko = "#00C48Cdd"
 # fr = "#8B5CF6dd"
 # de = "#E6A800dd"
-
-[mouse]
-# size と offset は 96 DPI 論理ピクセル（各モニターの倍率に応じて自動スケーリング）
-enable = true
-size = 5
-offset_x = 0
-offset_y = 3
-target_cursors = [32513, 32512]
 
 [caret]
 # size と offset は 96 DPI 論理ピクセル（各モニターの倍率に応じて自動スケーリング）
@@ -44,6 +36,13 @@ track_interval_ms = 50
 # default は全体設定、その他は exe 名（大文字小文字無視）で上書き
 default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
 "winword.exe" = ["uia_selection", "uia_empty_edit"]
+
+[text_popup]
+# caret からのオフセット（96 DPI 基準の論理 px）
+offset_x = 8
+offset_y = -48
+# 表示時間（ミリ秒）
+duration_ms = 900
 
 [autoswitch]
 enable = true          # 自動切替の初期状態（トレイメニューで切替可）

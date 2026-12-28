@@ -13,7 +13,6 @@ use crate::win_ctx::exe_dir;
 pub const POLL_INTERVAL_RANGE: std::ops::RangeInclusive<u64> = 1..=60_000;
 pub const SIZE_RANGE: std::ops::RangeInclusive<f32> = 1.0..=512.0;
 pub const OFFSET_RANGE: std::ops::RangeInclusive<f32> = -4096.0..=4096.0;
-pub const CURSOR_ID_RANGE: std::ops::RangeInclusive<u32> = 1..=0xFFFF;
 pub const LOG_LEVELS: &[&str] = &["off", "error", "warn", "info", "debug", "trace"];
 
 // ============================================================================
@@ -42,12 +41,10 @@ pub struct CaretConfig {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct MouseConfig {
-    pub enable: bool,
-    pub size: f32,
-    pub offset_x: f32,
-    pub offset_y: f32,
-    pub target_cursors: Vec<u32>,
+pub struct TextPopupConfig {
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub duration_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -135,7 +132,7 @@ pub struct Config {
     /// 光标检测方法及尝试顺序：`"default"` 为全局默认，其余键为小写 exe 文件名覆盖
     pub caret_methods: HashMap<String, Vec<DetectionSource>>,
     pub caret: CaretConfig,
-    pub mouse: MouseConfig,
+    pub text_popup: TextPopupConfig,
     pub autoswitch: AutoswitchConfig,
     pub ime_comp: ProcessFilter,
     pub log: LogConfig,
@@ -200,13 +197,7 @@ impl Default for Config {
                 offset_x: 0.0,
                 offset_y: 0.0,
             },
-            mouse: MouseConfig {
-                enable: true,
-                size: 5.0,
-                offset_x: 0.0,
-                offset_y: 3.0,
-                target_cursors: vec![32513, 32512],
-            },
+            text_popup: TextPopupConfig { offset_x: 8, offset_y: -48, duration_ms: 900 },
             autoswitch: AutoswitchConfig {
                 enable: true,
                 enter: "native".to_string(),
@@ -294,8 +285,8 @@ fn is_known_section(sec: &str) -> bool {
         "poll"
             | "tray"
             | "colors"
-            | "mouse"
             | "caret"
+            | "text_popup"
             | "caret_methods"
             | "autoswitch"
             | "ime_comp"
@@ -518,37 +509,9 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
     apply("caret", "offset_y", &mut |v| {
         parse_f32_range(v, OFFSET_RANGE, &mut config.caret.offset_y)
     });
-
-    apply("mouse", "enable", &mut |v| {
-        parse_bool(v, &mut config.mouse.enable)
-    });
-    apply("mouse", "size", &mut |v| {
-        parse_f32_range(v, SIZE_RANGE, &mut config.mouse.size)
-    });
-    apply("mouse", "offset_x", &mut |v| {
-        parse_f32_range(v, OFFSET_RANGE, &mut config.mouse.offset_x)
-    });
-    apply("mouse", "offset_y", &mut |v| {
-        parse_f32_range(v, OFFSET_RANGE, &mut config.mouse.offset_y)
-    });
-    apply("mouse", "target_cursors", &mut |v| {
-        let items: Vec<&str> = v
-            .trim_matches(|c| c == '[' || c == ']')
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        let parsed: Vec<u32> = items
-            .iter()
-            .filter_map(|s| s.parse::<u32>().ok().filter(|id| CURSOR_ID_RANGE.contains(id)))
-            .collect();
-        if parsed.len() == items.len() {
-            config.mouse.target_cursors = parsed;
-            true
-        } else {
-            false
-        }
-    });
+    apply("text_popup", "offset_x", &mut |v| parse_in_range(v, -4096i32..=4096, &mut config.text_popup.offset_x));
+    apply("text_popup", "offset_y", &mut |v| parse_in_range(v, -4096i32..=4096, &mut config.text_popup.offset_y));
+    apply("text_popup", "duration_ms", &mut |v| parse_in_range(v, 100u64..=10_000, &mut config.text_popup.duration_ms));
 
     apply("autoswitch", "enable", &mut |v| {
         parse_bool(v, &mut config.autoswitch.enable)
@@ -748,18 +711,14 @@ fn serialize_fixed_value(sec: &str, key: &str, cfg: &Config) -> Option<String> {
         ("poll", "state_interval_ms") => Some(cfg.poll.state_interval_ms.to_string()),
         ("tray", "enable") => Some(cfg.tray.enable.to_string()),
         ("tray", "language") => Some(quote_toml_str(&cfg.tray.language)),
-        ("mouse", "enable") => Some(cfg.mouse.enable.to_string()),
-        ("mouse", "size") => Some(format_f32(cfg.mouse.size)),
-        ("mouse", "offset_x") => Some(format_f32(cfg.mouse.offset_x)),
-        ("mouse", "offset_y") => Some(format_f32(cfg.mouse.offset_y)),
-        ("mouse", "target_cursors") => {
-            Some(format_toml_list(cfg.mouse.target_cursors.iter().map(u32::to_string)))
-        }
         ("caret", "enable") => Some(cfg.caret.enable.to_string()),
         ("caret", "size") => Some(format_f32(cfg.caret.size)),
         ("caret", "offset_x") => Some(format_f32(cfg.caret.offset_x)),
         ("caret", "offset_y") => Some(format_f32(cfg.caret.offset_y)),
         ("caret", "track_interval_ms") => Some(cfg.poll.caret_track_interval_ms.to_string()),
+        ("text_popup", "offset_x") => Some(cfg.text_popup.offset_x.to_string()),
+        ("text_popup", "offset_y") => Some(cfg.text_popup.offset_y.to_string()),
+        ("text_popup", "duration_ms") => Some(cfg.text_popup.duration_ms.to_string()),
         ("autoswitch", "enable") => Some(cfg.autoswitch.enable.to_string()),
         ("autoswitch", "enter") => Some(quote_toml_str(&cfg.autoswitch.enter)),
         ("autoswitch", "method") => Some(quote_toml_str(cfg.autoswitch.method.as_str())),
@@ -957,7 +916,7 @@ mod tests {
         poll.insert("state_interval_ms".to_string(), "200".to_string());
         user.insert("poll".to_string(), poll);
         let (merged, missing) = merge_template(&user, &HashMap::new(), Lang::Zh);
-        assert_eq!(missing, 27);
+        assert_eq!(missing, 22);
         assert!(merged.contains("state_interval_ms = 200"));
         assert!(merged.contains("caps = \"#a0a0a0dd\""));
         assert!(merged.contains("en = \"#0077ffdd\""));
@@ -966,16 +925,15 @@ mod tests {
         assert!(merged.contains("ko = \"#00C48Cdd\""));
         assert!(merged.contains("track_interval_ms = 50"));
         assert!(!merged.contains("track_interval_ms = 10"));
-        assert!(merged.contains("target_cursors = [32513, 32512]"));
         assert!(merged.contains("match = [\"zed.exe\", \"wezterm-gui.exe\"]"));
         let default_line = merged.lines().find(|l| l.starts_with("default =")).unwrap();
         assert!(default_line.contains("ime_comp"));
         assert!(default_line.find("ime_comp").unwrap() < default_line.find("uia_empty_edit").unwrap());
         assert!(merged.contains("\"winword.exe\" = [\"uia_selection\", \"uia_empty_edit\"]"));
-        let p_mouse = merged.find("[mouse]").unwrap();
+        assert!(!merged.contains("[mouse]"));
         let p_caret = merged.find("[caret]").unwrap();
         let p_methods = merged.find("[caret_methods]").unwrap();
-        assert!(p_mouse < p_caret && p_caret < p_methods);
+        assert!(p_caret < p_methods);
     }
 
     #[test]
@@ -987,7 +945,7 @@ mod tests {
         );
         let user = HashMap::new();
         let (merged, missing) = merge_template(&user, &raw_dyn, Lang::Zh);
-        assert_eq!(missing, 23);
+        assert_eq!(missing, 18);
         assert!(merged.contains("# en = \"#0077ffdd\""));
         assert!(merged.contains("fr = \"#336699dd\""));
         assert!(!merged.contains("\nen = \"#0077ffdd\""));
@@ -1092,11 +1050,9 @@ mod tests {
         cfg.caret.size = 8.5;
         cfg.caret.offset_x = -4.25;
         cfg.caret.offset_y = 6.0;
-        cfg.mouse.enable = false;
-        cfg.mouse.size = 10.5;
-        cfg.mouse.offset_x = 3.2;
-        cfg.mouse.offset_y = -2.5;
-        cfg.mouse.target_cursors = vec![32513];
+        cfg.text_popup.offset_x = 12;
+        cfg.text_popup.offset_y = -30;
+        cfg.text_popup.duration_ms = 1200;
         cfg.caret_methods.insert(
             "code.exe".to_string(),
             vec![DetectionSource::MsaaCaret, DetectionSource::GuiInfo],
@@ -1116,7 +1072,7 @@ mod tests {
         assert_eq!(parsed, cfg);
 
         // 校验 [colors] 与 [caret_methods] 排序约定
-        let colors_block = toml.split("[colors]").nth(1).unwrap().split("[mouse]").next().unwrap();
+        let colors_block = toml.split("[colors]").nth(1).unwrap().split("[caret]").next().unwrap();
         let color_keys: Vec<&str> = colors_block
             .lines()
             .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
@@ -1149,14 +1105,12 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_mouse_track_interval_is_ignored_and_dropped() {
-        // 旧配置残留 [mouse] track_interval_ms 应被安全忽略，修复回写后不再出现
-        let legacy = "[mouse]\ntrack_interval_ms = 10\n";
-        let (cfg, repaired) = parse_and_repair(legacy);
-        assert_eq!(cfg, Config::default());
-        let fixed = repaired.expect("缺失其他模板键应触发回写");
-        assert!(!fixed.contains("track_interval_ms = 10"));
-        assert!(fixed.contains("track_interval_ms = 50"));
+    fn test_legacy_mouse_section_is_dropped() {
+        let legacy = "[mouse]\nenable = true\nsize = 7\n";
+        let (_cfg, repaired) = parse_and_repair(legacy);
+        let fixed = repaired.expect("旧鼠标设置应从修复配置中移除");
+        assert!(!fixed.contains("[mouse]"));
+        assert!(!fixed.contains("size = 7"));
     }
 
     #[test]
@@ -1220,14 +1174,11 @@ mod tests {
 
     #[test]
     fn test_float_parse_and_serialize() {
-        let toml = "[caret]\nsize = 5.5\noffset_x = -1.25\noffset_y = 0.5\n[mouse]\nsize = 1.0\noffset_x = -4096.0\noffset_y = 4096.0\n";
+        let toml = "[caret]\nsize = 5.5\noffset_x = -1.25\noffset_y = 0.5\n";
         let (cfg, repaired) = parse_and_repair(toml);
         assert_eq!(cfg.caret.size, 5.5);
         assert_eq!(cfg.caret.offset_x, -1.25);
         assert_eq!(cfg.caret.offset_y, 0.5);
-        assert_eq!(cfg.mouse.size, 1.0);
-        assert_eq!(cfg.mouse.offset_x, -4096.0);
-        assert_eq!(cfg.mouse.offset_y, 4096.0);
         assert!(repaired.is_some());
 
         let out = serialize_config(&cfg);
@@ -1239,9 +1190,8 @@ mod tests {
         assert!(!out.contains("1.20000005"));
 
         // 超界与非有限值均应回退默认
-        let invalid = "[caret]\nsize = 0.9\noffset_x = -4096.5\noffset_y = -inf\n[mouse]\nsize = 512.1\noffset_x = 4096.1\noffset_y = NaN\n";
+        let invalid = "[caret]\nsize = 0.9\noffset_x = -4096.5\noffset_y = -inf\n";
         let (reverted, _) = parse_and_repair(invalid);
         assert_eq!(reverted.caret, Config::default().caret);
-        assert_eq!(reverted.mouse, Config::default().mouse);
     }
 }

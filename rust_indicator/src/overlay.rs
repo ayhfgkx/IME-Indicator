@@ -3,10 +3,12 @@
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    CreateCompatibleDC, CreateDIBSection, CreateRoundRectRgn, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, FillRgn, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    DRAW_TEXT_FORMAT, TRANSPARENT,
 };
 use windows::Win32::Graphics::GdiPlus::{
     GdipCreateFromHDC, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
@@ -20,7 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
     RegisterClassExW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
-    ULW_ALPHA, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, ULW_ALPHA,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -95,6 +98,7 @@ pub struct IndicatorOverlay {
     last_bitmap: Option<BitmapKey>,
     last_pos: Option<(i32, i32)>,
     last_render: Option<Instant>,
+    last_text_state: Option<(String, i32, i32, i32)>,
 }
 
 impl IndicatorOverlay {
@@ -112,6 +116,7 @@ impl IndicatorOverlay {
             last_bitmap: None,
             last_pos: None,
             last_render: None,
+            last_text_state: None,
         }
     }
 
@@ -196,6 +201,7 @@ impl IndicatorOverlay {
             self.offset_x = offset_x;
             self.offset_y = offset_y;
             self.last_state = None;
+            self.last_text_state = None;
         }
     }
 
@@ -287,6 +293,66 @@ impl IndicatorOverlay {
         }
     }
 
+    /// 更新为独立深色胶囊文本，使用与圆点相同的分层窗口和 DIB 提交路径。
+    pub fn update_text(&mut self, text: &str, x: i32, y: i32, caret_h: i32) {
+        if self.hwnd.0.is_null() || text.is_empty() {
+            return;
+        }
+        let dpi = monitor_dpi(x, y) as f32 / 96.0;
+        let width = (36.0 * dpi).round().max(24.0) as i32;
+        let height = (28.0 * dpi).round().max(20.0) as i32;
+        let offset_x = (self.offset_x * dpi).round() as i32;
+        let offset_y = (self.offset_y * dpi).round() as i32;
+        let mut monitor = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let hmonitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+        let bounds = if unsafe { GetMonitorInfoW(hmonitor, &mut monitor) }.as_bool() {
+            monitor.rcMonitor
+        } else { RECT { left: 0, top: 0, right: 32767, bottom: 32767 } };
+        let left = x.saturating_add(offset_x).clamp(bounds.left, (bounds.right - width).max(bounds.left));
+        let top = y.saturating_add(caret_h).saturating_add(offset_y).clamp(bounds.top, (bounds.bottom - height).max(bounds.top));
+        let state = (text.to_owned(), x, y, caret_h);
+        if self.last_text_state.as_ref() == Some(&state)
+            && self.last_render.is_some_and(|t| t.elapsed() < IDLE_REFRESH_INTERVAL) { return; }
+
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() { return; }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_invalid() { let _ = ReleaseDC(None, screen_dc); return; }
+            let bmi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: height, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            let Ok(bitmap) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(mem_dc); let _ = ReleaseDC(None, screen_dc); return;
+            };
+            let old = SelectObject(mem_dc, bitmap);
+            if !bits.is_null() { std::ptr::write_bytes(bits.cast::<u8>(), 0, (width * height * 4) as usize); }
+            let region = CreateRoundRectRgn(0, 0, width, height, height, height);
+            let brush = CreateSolidBrush(COLORREF(0x0031_2A25));
+            if !region.is_invalid() && !brush.is_invalid() { let _ = FillRgn(mem_dc, region, brush); }
+            let mut rect = RECT { left: 1, top: 0, right: width - 1, bottom: height };
+            let mut wide = to_wide(text);
+            let _ = SetBkMode(mem_dc, TRANSPARENT);
+            let _ = SetTextColor(mem_dc, COLORREF(if text == "A" { 0x004B_B8F2 } else { 0x00FA_F8F7 }));
+            let _ = DrawTextW(mem_dc, &mut wide, &mut rect, DRAW_TEXT_FORMAT(0x0001 | 0x0004 | 0x0020 | 0x0800));
+            if !bits.is_null() {
+                let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
+                for pixel in pixels { if *pixel & 0x00ff_ffff != 0 { *pixel |= 0xff00_0000; } }
+            }
+            let dest = POINT { x: left, y: top };
+            let size = SIZE { cx: width, cy: height };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BlendFunction { blend_op: AC_SRC_OVER, blend_flags: 0, source_constant_alpha: 255, alpha_format: AC_SRC_ALPHA };
+            let ok = UpdateLayeredWindow(self.hwnd, screen_dc, Some(&dest), Some(&size), mem_dc, Some(&src), COLORREF(0), Some(&blend as *const BlendFunction as *const _), ULW_ALPHA).is_ok();
+            if !brush.is_invalid() { let _ = DeleteObject(brush); }
+            if !region.is_invalid() { let _ = DeleteObject(region); }
+            SelectObject(mem_dc, old); let _ = DeleteObject(bitmap); let _ = DeleteDC(mem_dc); let _ = ReleaseDC(None, screen_dc);
+            if ok {
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                self.last_text_state = Some(state); self.last_pos = Some((left, top)); self.last_render = Some(Instant::now());
+            } else { self.clear_cache(); self.last_text_state = None; }
+        }
+    }
+
     /// 静止休眠期按需保活重绘：仅在悬浮窗可见、已有缓存状态且距上次渲染已满 `IDLE_REFRESH_INTERVAL` 时重绘，
     /// 防止 Win11 DWM / MPO 静止合成异常导致透明圆点变黑方块，并排空窗口消息。
     pub fn refresh_if_needed(&mut self) {
@@ -297,6 +363,11 @@ impl IndicatorOverlay {
                 .is_some_and(|t| t.elapsed() >= IDLE_REFRESH_INTERVAL)
         {
             self.update(x, y, color, caret_h);
+        } else if self.shown
+            && let Some((text, x, y, caret_h)) = self.last_text_state.clone()
+            && self.last_render.is_some_and(|t| t.elapsed() >= IDLE_REFRESH_INTERVAL)
+        {
+            self.update_text(&text, x, y, caret_h);
         }
         self.pump_messages();
     }
