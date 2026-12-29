@@ -66,7 +66,7 @@ fn apply<T>(
         return NovaControlResult::UnavailableBeforeSend;
     };
     log::debug!("[nova] stage=precheck context_current=true sender_called=false");
-    log::debug!("[nova] stage=pre-send checking server={server:?} command={command} wparam={command} lparam=0");
+    log::debug!("[nova] stage=pre-send checking server_present=true command={command} wparam={command} lparam=0");
     if !valid() {
         log::debug!("[nova] stage=pre-send cancelled sender_called=false");
         return NovaControlResult::CancelledBeforeSend;
