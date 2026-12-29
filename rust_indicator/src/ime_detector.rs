@@ -160,7 +160,7 @@ impl ImeDetector {
         let (open, conv) = read_ime_raw(ime_hwnd);
         let raw = (ime_hwnd.0 as usize, open, conv);
         if self.log_next_readback.is_some() || self.last_raw != Some(raw) {
-            log::debug!("[ime_detector] 只读状态 前台=0x{:x} 焦点=0x{:x} IME窗口=0x{:x} LANGID=0x{:04x} open={open:?} conversion={conv:?}（None=超时/错误；0 是有效值）", ctx.fore.0 as usize, ctx.focus_hwnd.0 as usize, raw.0, ctx.langid);
+            log::debug!("[ime_detector] 只读状态 前台=0x{:x} 焦点=0x{:x} ime_focus_hwnd=0x{:x} IME窗口=0x{:x} LANGID=0x{:04x} open={open:?} conversion={conv:?}（None=超时/错误；0 是有效值）", ctx.fore.0 as usize, ctx.focus_hwnd.0 as usize, ctx.ime_focus_hwnd.0 as usize, raw.0, ctx.langid);
             self.last_raw = Some(raw);
         }
         let probed = state_from_raw(open, conv, ctx.primary_lang)

@@ -33,6 +33,13 @@ pub const IMC_GETOPENSTATUS: usize = 0x5;
 pub const IMC_SETOPENSTATUS: usize = 0x6;
 pub const IME_CMODE_NATIVE: u32 = 0x0001;
 
+fn ime_focus_hwnd(focus: HWND, caret: HWND, active: HWND, fore: HWND) -> HWND {
+    [focus, caret, active, fore]
+        .into_iter()
+        .find(|hwnd| !hwnd.0.is_null())
+        .unwrap_or_default()
+}
+
 /// 当前可执行文件所在目录（config.toml、latest.log、注入 payload 均落于此）
 pub fn exe_dir() -> PathBuf {
     std::env::current_exe()
@@ -68,6 +75,27 @@ pub fn shell_open(path: &Path) {
             None,
             SW_SHOW,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ime_focus_hwnd;
+    use windows::Win32::Foundation::HWND;
+
+    fn hwnd(value: usize) -> HWND {
+        HWND(value as *mut _)
+    }
+
+    #[test]
+    fn ime_focus_prefers_focus_then_caret_active_and_foreground() {
+        let (focus, caret, active, fore) = (hwnd(1), hwnd(2), hwnd(3), hwnd(4));
+        let empty = HWND::default();
+
+        assert_eq!(ime_focus_hwnd(focus, caret, active, fore), focus);
+        assert_eq!(ime_focus_hwnd(empty, caret, active, fore), caret);
+        assert_eq!(ime_focus_hwnd(empty, empty, active, fore), active);
+        assert_eq!(ime_focus_hwnd(empty, empty, empty, fore), fore);
     }
 }
 
@@ -225,7 +253,7 @@ pub struct ForegroundSnapshot {
     pub elevated: bool,
     /// `GUITHREADINFO.hwndFocus`，为空时回退 `fore`（供光标探测与自动切换标识使用）
     pub focus_hwnd: HWND,
-    /// `GUITHREADINFO.hwndFocus -> hwndActive -> fore`（供 IME 控制窗口查找使用）
+    /// IME 控制窗口查找目标：`hwndFocus -> hwndCaret -> hwndActive -> fore`
     pub ime_focus_hwnd: HWND,
     pub langid: u16,
     pub primary_lang: u16,
@@ -263,13 +291,12 @@ impl ForegroundSnapshot {
                 } else {
                     fore
                 };
-                let ime_focus = if !gui_info.hwndFocus.0.is_null() {
-                    gui_info.hwndFocus
-                } else if !gui_info.hwndActive.0.is_null() {
-                    gui_info.hwndActive
-                } else {
-                    fore
-                };
+                let ime_focus = ime_focus_hwnd(
+                    gui_info.hwndFocus,
+                    gui_info.hwndCaret,
+                    gui_info.hwndActive,
+                    fore,
+                );
                 (focus, ime_focus)
             } else {
                 (fore, fore)
