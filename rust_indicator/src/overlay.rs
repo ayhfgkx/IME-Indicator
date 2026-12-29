@@ -368,9 +368,11 @@ impl IndicatorOverlay {
                         let shape_a = covered * 255 / 16;
                         let index = (py * width + px) as usize;
                         let raw = pixels[index];
-                        let tcov = (((raw & 255).saturating_mul(255) / fg_b.max(1)).min(255)
-                            .max((((raw >> 8) & 255).saturating_mul(255) / fg_g.max(1)).min(255))
-                            .max((((raw >> 16) & 255).saturating_mul(255) / fg_r.max(1)).min(255)) * shape_a / 255;
+                        let blue_coverage = ((raw & 255).saturating_mul(255) / fg_b.max(1)).min(255);
+                        let green_coverage = (((raw >> 8) & 255).saturating_mul(255) / fg_g.max(1)).min(255);
+                        let red_coverage = (((raw >> 16) & 255).saturating_mul(255) / fg_r.max(1)).min(255);
+                        let glyph_coverage = blue_coverage.max(green_coverage).max(red_coverage);
+                        let tcov = glyph_coverage * shape_a / 255;
                         let a = shape_a * bg_alpha / 255;
                         let inv = 255 - tcov;
                         let out_a = tcov + a * inv / 255;
