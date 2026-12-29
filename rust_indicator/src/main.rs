@@ -390,6 +390,10 @@ impl DetectorWorker {
         }
 
         let lang = self.ime_detector.detect(snap.as_ref());
+        // A fresh WM sample may drive the best-effort label, but diagnostics still mark it as a mirror.
+        if self.ime_state_unconfirmed && self.ime_detector.is_fresh() {
+            self.ime_state_unconfirmed = false;
+        }
         let raw = self.ime_detector.raw_observation();
         let diagnostic_key = snap.as_ref().map(|ctx| {
             SnapshotKey::new(ctx, focus_generation, self.watcher.last_gen)
