@@ -68,33 +68,54 @@ pub fn render(
         change.continuous = true;
     }
 
-    ui.card().w_fill().children(|ui| {
-        let metrics = IndicatorMetrics {
-            title: strings.card_caret,
-            enable: &mut draft.caret.enable,
-            size: &mut draft.caret.size,
-            offset_x: &mut draft.caret.offset_x,
-            offset_y: &mut draft.caret.offset_y,
-        };
-        change.merge(render_indicator_metrics(ui, metrics, strings));
-    });
+    ui.row().w_fill().gap(10).items_stretch().children(|ui| {
+        ui.card().w_fill().children(|ui| {
+            let metrics = IndicatorMetrics {
+                title: strings.card_caret,
+                enable: &mut draft.caret.enable,
+                size: &mut draft.caret.size,
+                offset_x: &mut draft.caret.offset_x,
+                offset_y: &mut draft.caret.offset_y,
+            };
+            change.merge(render_indicator_metrics(ui, metrics, strings));
+        });
 
-    ui.card().w_fill().children(|ui| {
-        ui.heading(strings.card_text_popup);
-        for (label, value, range) in [
-            (strings.field_popup_duration, &mut draft.text_popup.duration_ms, 100u64..=10_000),
-        ] {
-            ui.row().w_fill().gap(8).children(|ui| {
-                ui.text(label).text_sm().muted().w(88);
-                if ui.number_input(value, range).step(100).small().w(90).changed() { change.continuous = true; }
+        ui.card().w_fill().children(|ui| {
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.heading(strings.card_text_popup);
+                ui.spacer();
+                if ui.switch(&mut draft.text_popup.enable, "").aria_label(strings.field_popup_enabled).changed() {
+                    change.discrete = true;
+                }
             });
-        }
-        for (label, value) in [(strings.field_popup_x, &mut draft.text_popup.offset_x), (strings.field_popup_y, &mut draft.text_popup.offset_y)] {
-            ui.row().w_fill().gap(8).children(|ui| {
-                ui.text(label).text_sm().muted().w(88);
-                if ui.number_input(value, -4096..=4096).step(1).small().w(90).changed() { change.continuous = true; }
+            ui.column().w_fill().gap(6).disabled(!draft.text_popup.enable).children(|ui| {
+                for (label, value) in [(strings.field_popup_x, &mut draft.text_popup.offset_x), (strings.field_popup_y, &mut draft.text_popup.offset_y)] {
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        ui.text(label).text_sm().muted().w(62);
+                        if ui.number_input(value, -4096..=4096).small().w(74).changed() { change.continuous = true; }
+                    });
+                }
+                ui.row().w_fill().gap(6).children(|ui| {
+                    ui.text(strings.field_popup_duration).text_sm().muted().w(62);
+                    if ui.number_input(&mut draft.text_popup.duration_ms, 100u64..=10_000).step(100).small().w(74).changed() { change.continuous = true; }
+                });
+                for (label, value) in [
+                    (strings.field_popup_padding_x, &mut draft.text_popup.padding_x),
+                    (strings.field_popup_padding_y, &mut draft.text_popup.padding_y),
+                ] {
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        ui.text(label).text_sm().muted().w(62);
+                        if ui.number_input(value, 0u32..=256).small().w(74).changed() { change.continuous = true; }
+                    });
+                }
+                ui.row().w_fill().gap(6).children(|ui| {
+                    ui.text(strings.field_popup_opacity).text_sm().muted().w(62);
+                    if ui.number_input(&mut draft.text_popup.opacity_percent, 0u32..=100).step(5).small().w(74).changed() {
+                        change.continuous = true;
+                    }
+                });
             });
-        }
+        });
     });
 
     // 底部状态颜色卡片

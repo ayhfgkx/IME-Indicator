@@ -38,11 +38,15 @@ default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edi
 "winword.exe" = ["uia_selection", "uia_empty_edit"]
 
 [text_popup]
+enable = true            # caret と独立した文字ポップアップ表示
 # caret からのオフセット（96 DPI 基準の論理 px）
 offset_x = 12
 offset_y = -14
 # 表示時間（ミリ秒）
 duration_ms = 900
+padding_x = 10            # 左右の文字余白（論理 px）
+padding_y = 6             # 上下の文字余白（論理 px）
+opacity_percent = 87      # ポップアップ全体の不透明度（0–100）
 
 [autoswitch]
 enable = true          # 自動切替の初期状態（トレイメニューで切替可）

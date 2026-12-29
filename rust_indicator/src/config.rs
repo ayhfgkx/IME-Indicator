@@ -42,9 +42,13 @@ pub struct CaretConfig {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextPopupConfig {
+    pub enable: bool,
     pub offset_x: i32,
     pub offset_y: i32,
     pub duration_ms: u64,
+    pub padding_x: u32,
+    pub padding_y: u32,
+    pub opacity_percent: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,7 +201,7 @@ impl Default for Config {
                 offset_x: 0.0,
                 offset_y: 0.0,
             },
-            text_popup: TextPopupConfig { offset_x: 12, offset_y: -14, duration_ms: 900 },
+            text_popup: TextPopupConfig { enable: true, offset_x: 12, offset_y: -14, duration_ms: 900, padding_x: 10, padding_y: 6, opacity_percent: 87 },
             autoswitch: AutoswitchConfig {
                 enable: true,
                 enter: "native".to_string(),
@@ -301,6 +305,7 @@ trait ConfigNum {
 }
 
 impl ConfigNum for u64 {}
+impl ConfigNum for u32 {}
 impl ConfigNum for i32 {}
 
 impl ConfigNum for f32 {
@@ -510,9 +515,13 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
     apply("caret", "offset_y", &mut |v| {
         parse_f32_range(v, OFFSET_RANGE, &mut config.caret.offset_y)
     });
+    apply("text_popup", "enable", &mut |v| parse_bool(v, &mut config.text_popup.enable));
     apply("text_popup", "offset_x", &mut |v| parse_in_range(v, -4096i32..=4096, &mut config.text_popup.offset_x));
     apply("text_popup", "offset_y", &mut |v| parse_in_range(v, -4096i32..=4096, &mut config.text_popup.offset_y));
     apply("text_popup", "duration_ms", &mut |v| parse_in_range(v, 100u64..=10_000, &mut config.text_popup.duration_ms));
+    apply("text_popup", "padding_x", &mut |v| parse_in_range(v, 0u32..=256, &mut config.text_popup.padding_x));
+    apply("text_popup", "padding_y", &mut |v| parse_in_range(v, 0u32..=256, &mut config.text_popup.padding_y));
+    apply("text_popup", "opacity_percent", &mut |v| parse_in_range(v, 0u32..=100, &mut config.text_popup.opacity_percent));
 
     apply("autoswitch", "enable", &mut |v| {
         parse_bool(v, &mut config.autoswitch.enable)
@@ -732,9 +741,13 @@ fn serialize_fixed_value(sec: &str, key: &str, cfg: &Config) -> Option<String> {
         ("caret", "offset_x") => Some(format_f32(cfg.caret.offset_x)),
         ("caret", "offset_y") => Some(format_f32(cfg.caret.offset_y)),
         ("caret", "track_interval_ms") => Some(cfg.poll.caret_track_interval_ms.to_string()),
+        ("text_popup", "enable") => Some(cfg.text_popup.enable.to_string()),
         ("text_popup", "offset_x") => Some(cfg.text_popup.offset_x.to_string()),
         ("text_popup", "offset_y") => Some(cfg.text_popup.offset_y.to_string()),
         ("text_popup", "duration_ms") => Some(cfg.text_popup.duration_ms.to_string()),
+        ("text_popup", "padding_x") => Some(cfg.text_popup.padding_x.to_string()),
+        ("text_popup", "padding_y") => Some(cfg.text_popup.padding_y.to_string()),
+        ("text_popup", "opacity_percent") => Some(cfg.text_popup.opacity_percent.to_string()),
         ("autoswitch", "enable") => Some(cfg.autoswitch.enable.to_string()),
         ("autoswitch", "enter") => Some(quote_toml_str(&cfg.autoswitch.enter)),
         ("autoswitch", "method") => Some(quote_toml_str(cfg.autoswitch.method.as_str())),
@@ -932,7 +945,7 @@ mod tests {
         poll.insert("state_interval_ms".to_string(), "200".to_string());
         user.insert("poll".to_string(), poll);
         let (merged, missing) = merge_template(&user, &HashMap::new(), Lang::Zh);
-        assert_eq!(missing, 25);
+        assert_eq!(missing, 29);
         assert!(merged.contains("state_interval_ms = 200"));
         assert!(merged.contains("caps = \"#a0a0a0dd\""));
         assert!(merged.contains("en = \"#0077ffdd\""));
@@ -961,7 +974,7 @@ mod tests {
         );
         let user = HashMap::new();
         let (merged, missing) = merge_template(&user, &raw_dyn, Lang::Zh);
-        assert_eq!(missing, 21);
+        assert_eq!(missing, 25);
         assert!(merged.contains("# en = \"#0077ffdd\""));
         assert!(merged.contains("fr = \"#336699dd\""));
         assert!(!merged.contains("\nen = \"#0077ffdd\""));
@@ -1066,9 +1079,13 @@ mod tests {
         cfg.caret.size = 8.5;
         cfg.caret.offset_x = -4.25;
         cfg.caret.offset_y = 6.0;
+        cfg.text_popup.enable = false;
         cfg.text_popup.offset_x = 12;
         cfg.text_popup.offset_y = -30;
         cfg.text_popup.duration_ms = 1200;
+        cfg.text_popup.padding_x = 18;
+        cfg.text_popup.padding_y = 9;
+        cfg.text_popup.opacity_percent = 63;
         cfg.caret_methods.insert(
             "code.exe".to_string(),
             vec![DetectionSource::MsaaCaret, DetectionSource::GuiInfo],
@@ -1126,6 +1143,10 @@ mod tests {
         let (migrated, repaired) = parse_and_repair(old_default);
         assert_eq!(migrated.text_popup.offset_x, 12);
         assert_eq!(migrated.text_popup.offset_y, -14);
+        assert!(migrated.text_popup.enable);
+        assert_eq!(migrated.text_popup.padding_x, 10);
+        assert_eq!(migrated.text_popup.padding_y, 6);
+        assert_eq!(migrated.text_popup.opacity_percent, 87);
         assert!(repaired.is_some_and(|text| {
             text.contains("offset_x = 12") && text.contains("offset_y = -14")
         }));
@@ -1135,6 +1156,8 @@ mod tests {
         assert_eq!(preserved.text_popup.offset_x, 8);
         assert_eq!(preserved.text_popup.offset_y, -48);
         assert_eq!(preserved.text_popup.duration_ms, 1200);
+        assert_eq!(preserved.text_popup.padding_x, 10);
+        assert_eq!(preserved.text_popup.opacity_percent, 87);
     }
 
     #[test]

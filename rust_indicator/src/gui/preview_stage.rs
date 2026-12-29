@@ -57,6 +57,9 @@ struct CaretPreview<'a> {
     active_argb: Option<u32>,
     popup_offset: (i32, i32),
     popup_label: &'a str,
+    popup_enabled: bool,
+    popup_padding: (u32, u32),
+    popup_opacity: u32,
 }
 
 /// 汇总实际存在的状态键（colors ∪ 缓存，含已暂时停用但仍在缓存中的键）：
@@ -116,6 +119,7 @@ pub fn render(
 
     let active_argb = draft.colors.get(preview_lang.as_str()).copied();
     let popup_offset = (draft.text_popup.offset_x, draft.text_popup.offset_y);
+    let mut popup_size = (0.0, 0.0);
     let mut canvas_resp = None;
     ui.row()
         .w_fill()
@@ -141,8 +145,11 @@ pub fn render(
                             active_argb,
                             popup_offset,
                             popup_label,
+                            popup_enabled: draft.text_popup.enable,
+                            popup_padding: (draft.text_popup.padding_x, draft.text_popup.padding_y),
+                            popup_opacity: draft.text_popup.opacity_percent,
                         };
-                        paint_caret_preview(p, &view, paint_caret_subject);
+                        popup_size = paint_caret_preview(p, &view, paint_caret_subject);
                     }));
                 });
         });
@@ -151,10 +158,13 @@ pub fn render(
     let rect = canvas_resp.rect();
     let (ax, ay) = subject_anchor(rect.w, rect.h);
     let caret_center = (rect.x + ax + caret_cfg.offset_x * PREVIEW_SCALE, rect.y + ay + caret_cfg.offset_y * PREVIEW_SCALE);
-    let popup_rect = Rect::new(rect.x + ax + draft.text_popup.offset_x as f32, rect.y + ay + draft.text_popup.offset_y as f32, popup_visual::WIDTH, popup_visual::HEIGHT);
+    let popup_rect = Rect::new(rect.x + ax + draft.text_popup.offset_x as f32, rect.y + ay + draft.text_popup.offset_y as f32, popup_size.0, popup_size.1);
     let pointer = ui.pointer();
     let inside_stage = pointer.is_some_and(|pt| rect_contains(rect, pt, 0.0));
-    let popup_hit = inside_stage && pointer.is_some_and(|pt| rect_contains(popup_rect, pt, POPUP_HIT_PADDING));
+    let popup_hit = draft.text_popup.enable
+        && draft.text_popup.opacity_percent > 0
+        && inside_stage
+        && pointer.is_some_and(|pt| rect_contains(popup_rect, pt, POPUP_HIT_PADDING));
     let caret_hit_radius = CARET_HIT_RADIUS.max(caret_cfg.size.max(1.0) + 8.0);
     let caret_hit = inside_stage && pointer.is_some_and(|pt| (pt.0 - caret_center.0).powi(2) + (pt.1 - caret_center.1).powi(2) <= caret_hit_radius.powi(2));
     let target = if popup_hit { DragTarget::Popup } else if caret_hit { DragTarget::Caret } else { DragTarget::None };
@@ -225,10 +235,10 @@ fn paint_caret_preview(
     p: &mut Painter<'_>,
     view: &CaretPreview<'_>,
     draw_subject: fn(&mut Painter<'_>, Rect, f32) -> (f32, f32),
-) {
+) -> (f32, f32) {
     let (w, h) = p.size();
     if w <= 0.0 || h <= 0.0 {
-        return;
+        return (0.0, 0.0);
     }
 
     let t = *p.theme();
@@ -242,31 +252,21 @@ fn paint_caret_preview(
     let cx = ax + view.offset.0 * PREVIEW_SCALE;
     let cy = ay + view.offset.1 * PREVIEW_SCALE;
     paint_indicator_dot(p, (cx, cy), view.size, view.active_color, fade);
-    let popup = Rect::new(
-        ax + view.popup_offset.0 as f32,
-        ay + view.popup_offset.1 as f32,
-        popup_visual::WIDTH,
-        popup_visual::HEIGHT,
-    );
-    let popup_argb = view.active_argb.unwrap_or(0);
-    let popup_bg = argb_to_cpui(popup_visual::background(popup_argb));
-    p.rounded(popup, popup_visual::RADIUS, popup_bg.alpha(fade));
     let popup_font = Font::ui(popup_visual::FONT_SIZE);
-    let popup_width = p.measure(popup_font, view.popup_label);
-    let popup_color = if view.popup_label == "A" {
-        Color::hex(popup_visual::CAPS_TEXT)
-    } else {
-        Color::hex(popup_visual::TEXT)
-    };
-    p.text(
-        popup_font,
-        (
-            popup.x + (popup.w - popup_width) * 0.5,
-            popup.y + (popup.h - popup_visual::FONT_SIZE) * 0.5 + popup_visual::FONT_LINE_OFFSET,
-        ),
-        view.popup_label,
-        popup_color.alpha(fade),
-    );
+    let popup_text_width = p.measure(popup_font, view.popup_label);
+    let spec = popup_visual::visual_spec(popup_text_width, popup_visual::FONT_LINE_HEIGHT, view.popup_padding.0, view.popup_padding.1, view.popup_opacity);
+    let popup = Rect::new(ax + view.popup_offset.0 as f32, ay + view.popup_offset.1 as f32, spec.width, spec.height);
+    if view.popup_enabled {
+        let popup_bg = argb_to_cpui(popup_visual::background(view.active_argb.unwrap_or(0)));
+        p.rounded(popup, popup_visual::RADIUS.min(spec.width.min(spec.height) * 0.5), popup_bg.alpha(spec.opacity));
+        let popup_color = if view.popup_label == "A" { Color::hex(popup_visual::CAPS_TEXT) } else { Color::hex(popup_visual::TEXT) };
+        p.text(
+            popup_font,
+            (popup.x + (popup.w - popup_text_width) * 0.5, popup.y + (popup.h - popup_visual::FONT_LINE_HEIGHT) * 0.5),
+            view.popup_label,
+            popup_color.alpha(spec.opacity),
+        );
+    }
 
     paint_named_offset(p, view.title, view.offset, 12.0, h - 30.0, label_color);
     paint_named_offset(
@@ -277,6 +277,7 @@ fn paint_caret_preview(
         h - 16.0,
         label_color,
     );
+    (spec.width, spec.height)
 }
 
 fn paint_caret_subject(p: &mut Painter<'_>, area: Rect, fade: f32) -> (f32, f32) {

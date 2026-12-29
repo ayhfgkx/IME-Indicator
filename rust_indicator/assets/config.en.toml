@@ -38,11 +38,15 @@ default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edi
 "winword.exe" = ["uia_selection", "uia_empty_edit"]
 
 [text_popup]
+enable = true            # Show the text popup independently of the caret
 # Popup offset from caret in logical pixels at 96 DPI
 offset_x = 12
 offset_y = -14
 # Display duration in milliseconds
 duration_ms = 900
+padding_x = 10            # Horizontal text padding in logical pixels
+padding_y = 6             # Vertical text padding in logical pixels
+opacity_percent = 87      # Overall popup opacity (0–100)
 
 [autoswitch]
 enable = true          # Initial auto-switch state (toggleable via tray menu)

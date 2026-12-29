@@ -326,6 +326,11 @@ impl DetectorWorker {
             cfg.text_popup.offset_x as f32,
             cfg.text_popup.offset_y as f32,
         );
+        if !cfg.text_popup.enable {
+            self.popup_signature = None;
+            self.popup_deadline = None;
+            self.popup_overlay.set_visible(false);
+        }
     }
 
     /// A 段（100ms）：更新语言状态、自动切换与 caret 悬浮窗显隐
@@ -360,7 +365,7 @@ impl DetectorWorker {
         // 左键闸门只在按键翻转方式下有用，其余方式不解码 Raw Input 鼠标事件
         self.monitor
             .set_left_release_tracking(auto && key_toggle.is_some());
-        let probe = if cfg.caret.enable || auto {
+        let probe = if cfg.caret.enable || cfg.text_popup.enable || auto {
             let (methods, ime_comp_allowed) = caret_probe_args(cfg, snap.as_ref());
             let started = Instant::now();
             let probe = self
@@ -424,7 +429,7 @@ impl DetectorWorker {
 
         // Keep the probe's focus HWND even on a brief position miss: movement/blink gaps in the same
         // input control must not clear the popup signature and cause a duplicate trigger.
-        let popup_focus = if cfg.caret.enable {
+        let popup_focus = if cfg.text_popup.enable {
             probe
                 .as_ref()
                 .filter(|p| !p.readonly_doc)
@@ -457,7 +462,7 @@ impl DetectorWorker {
                     self.popup_deadline = Some(Instant::now() + Duration::from_millis(cfg.text_popup.duration_ms));
                 }
                 if self.popup_deadline.is_some_and(|deadline| Instant::now() < deadline) {
-                    self.popup_overlay.update_text(&signature.1, x, y, h, self.color);
+                    self.popup_overlay.update_text(&signature.1, x, y, h, self.color, cfg.text_popup.padding_x, cfg.text_popup.padding_y, cfg.text_popup.opacity_percent);
                     self.popup_overlay.set_visible(true);
                 } else {
                     self.popup_overlay.set_visible(false);
@@ -498,7 +503,7 @@ impl DetectorWorker {
                 if let Some((_, label)) = self.popup_signature.as_ref()
                     && self.popup_deadline.is_some_and(|d| Instant::now() < d)
                 {
-                    self.popup_overlay.update_text(label, x, y, h, self.color);
+                    self.popup_overlay.update_text(label, x, y, h, self.color, self.watcher.cfg.text_popup.padding_x, self.watcher.cfg.text_popup.padding_y, self.watcher.cfg.text_popup.opacity_percent);
                     self.popup_overlay.set_visible(true);
                 }
             } else if self.popup_signature.is_some() {

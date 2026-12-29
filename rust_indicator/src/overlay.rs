@@ -6,7 +6,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    GetDC, GetMonitorInfoW, GetTextExtentPoint32W, MonitorFromPoint, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, FW_NORMAL,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
 };
@@ -99,7 +100,7 @@ pub struct IndicatorOverlay {
     last_bitmap: Option<BitmapKey>,
     last_pos: Option<(i32, i32)>,
     last_render: Option<Instant>,
-    last_text_state: Option<(String, i32, i32, i32, u32)>,
+    last_text_state: Option<(String, i32, i32, i32, u32, u32, u32, u32)>,
 }
 
 impl IndicatorOverlay {
@@ -295,23 +296,45 @@ impl IndicatorOverlay {
     }
 
     /// 更新为独立深色胶囊文本，使用与圆点相同的分层窗口和 DIB 提交路径。
-    pub fn update_text(&mut self, text: &str, x: i32, y: i32, caret_h: i32, bg_argb: u32) {
+    pub fn update_text(&mut self, text: &str, x: i32, y: i32, caret_h: i32, bg_argb: u32, padding_x: u32, padding_y: u32, opacity_percent: u32) {
         if self.hwnd.0.is_null() || text.is_empty() {
             return;
         }
         let dpi = monitor_dpi(x, y) as f32 / 96.0;
-        let width = (popup_visual::WIDTH * dpi).round().max(24.0) as i32;
-        let height = (popup_visual::HEIGHT * dpi).round().max(20.0) as i32;
+        let mut wide = to_wide(text);
+        let text_len = text.encode_utf16().count() as i32;
+        let font_name = to_wide(popup_visual::FONT_FAMILY);
+        let font = unsafe { CreateFontW(-(popup_visual::FONT_SIZE * dpi).round() as i32, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, 1, 0, 0, 4, 0, PCWSTR(font_name.as_ptr())) };
+        let measure_dc = unsafe { GetDC(None) };
+        if measure_dc.is_invalid() {
+            if !font.is_invalid() { unsafe { let _ = DeleteObject(font); } }
+            return;
+        }
+        if font.is_invalid() {
+            unsafe { let _ = ReleaseDC(None, measure_dc); }
+            return;
+        }
+        let old_font = unsafe { SelectObject(measure_dc, font) };
+        let mut text_size = SIZE::default();
+        let measured = unsafe {
+            GetTextExtentPoint32W(measure_dc, PCWSTR(wide.as_ptr()), text_len, &mut text_size).as_bool()
+        };
+        unsafe { SelectObject(measure_dc, old_font); let _ = DeleteObject(font); let _ = ReleaseDC(None, measure_dc); }
+        if !measured { return; }
+        let text_width = text_size.cx.max(1);
+        let text_height = text_size.cy.max(1);
+        let font_height_logical = (text_height as f32 / dpi).max(popup_visual::FONT_LINE_HEIGHT);
+        let spec = popup_visual::visual_spec(text_width as f32 / dpi, font_height_logical, padding_x, padding_y, opacity_percent);
+        let width = (spec.width * dpi).ceil().max(1.0) as i32;
+        let height = (spec.height * dpi).ceil().max(1.0) as i32;
         let offset_x = (self.offset_x * dpi).round() as i32;
         let offset_y = (self.offset_y * dpi).round() as i32;
         let mut monitor = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let hmonitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
-        let bounds = if unsafe { GetMonitorInfoW(hmonitor, &mut monitor) }.as_bool() {
-            monitor.rcMonitor
-        } else { RECT { left: 0, top: 0, right: 32767, bottom: 32767 } };
+        let bounds = if unsafe { GetMonitorInfoW(hmonitor, &mut monitor) }.as_bool() { monitor.rcMonitor } else { RECT { left: 0, top: 0, right: 32767, bottom: 32767 } };
         let left = x.saturating_add(offset_x).clamp(bounds.left, (bounds.right - width).max(bounds.left));
         let top = y.saturating_add(caret_h).saturating_add(offset_y).clamp(bounds.top, (bounds.bottom - height).max(bounds.top));
-        let state = (text.to_owned(), x, y, caret_h, bg_argb);
+        let state = (text.to_owned(), x, y, caret_h, bg_argb, padding_x, padding_y, opacity_percent);
         if self.last_text_state.as_ref() == Some(&state)
             && self.last_render.is_some_and(|t| t.elapsed() < IDLE_REFRESH_INTERVAL) { return; }
 
@@ -328,27 +351,24 @@ impl IndicatorOverlay {
             let old = SelectObject(mem_dc, bitmap);
             if !bits.is_null() { std::ptr::write_bytes(bits.cast::<u8>(), 0, (width * height * 4) as usize); }
             let bg = popup_visual::background(bg_argb);
-            let bg_alpha = bg >> 24;
+            let bg_alpha = 255;
             let bg_r = (bg >> 16) & 255;
             let bg_g = (bg >> 8) & 255;
             let bg_b = bg & 255;
-            let radius = (popup_visual::RADIUS * dpi).round() as i32;
-            let line_offset = (popup_visual::FONT_LINE_OFFSET * dpi).round() as i32;
+            let radius = (popup_visual::RADIUS * dpi).round().min(width.min(height) as f32 * 0.5).max(0.0) as i32;
             let mut rect = RECT {
-                left: 1,
-                top: line_offset,
-                right: width - 1,
-                bottom: height + line_offset,
+                left: (width - text_width) / 2,
+                top: (height - text_height) / 2,
+                right: (width + text_width) / 2,
+                bottom: (height + text_height) / 2,
             };
-            let mut wide = to_wide(text);
-            let text_len = text.encode_utf16().count();
             let font_name = to_wide(popup_visual::FONT_FAMILY);
             let font = CreateFontW(-(popup_visual::FONT_SIZE * dpi).round() as i32, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, 1, 0, 0, 4, 0, PCWSTR(font_name.as_ptr()));
             let old_font = SelectObject(mem_dc, font);
             let fg = if text == "A" { popup_visual::CAPS_TEXT } else { popup_visual::TEXT };
             let _ = SetBkMode(mem_dc, TRANSPARENT);
             let _ = SetTextColor(mem_dc, COLORREF(popup_visual::argb_to_colorref(0xff00_0000 | fg)));
-            let _ = DrawTextW(mem_dc, &mut wide[..text_len], &mut rect, DRAW_TEXT_FORMAT(0x0001 | 0x0004 | 0x0020 | 0x0800));
+            let _ = DrawTextW(mem_dc, &mut wide[..text_len as usize], &mut rect, DRAW_TEXT_FORMAT(0x0020 | 0x0800));
             if !bits.is_null() {
                 let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
                 let r = radius as f32;
@@ -385,7 +405,7 @@ impl IndicatorOverlay {
             let dest = POINT { x: left, y: top };
             let size = SIZE { cx: width, cy: height };
             let src = POINT { x: 0, y: 0 };
-            let blend = BlendFunction { blend_op: AC_SRC_OVER, blend_flags: 0, source_constant_alpha: 255, alpha_format: AC_SRC_ALPHA };
+            let blend = BlendFunction { blend_op: AC_SRC_OVER, blend_flags: 0, source_constant_alpha: (spec.opacity * 255.0).round() as u8, alpha_format: AC_SRC_ALPHA };
             let ok = UpdateLayeredWindow(self.hwnd, screen_dc, Some(&dest), Some(&size), mem_dc, Some(&src), COLORREF(0), Some(&blend as *const BlendFunction as *const _), ULW_ALPHA).is_ok();
             SelectObject(mem_dc, old); let _ = DeleteObject(bitmap); let _ = DeleteDC(mem_dc); let _ = ReleaseDC(None, screen_dc);
             if ok {
@@ -406,10 +426,10 @@ impl IndicatorOverlay {
         {
             self.update(x, y, color, caret_h);
         } else if self.shown
-            && let Some((text, x, y, caret_h, bg_argb)) = self.last_text_state.clone()
+            && let Some((text, x, y, caret_h, bg_argb, padding_x, padding_y, opacity_percent)) = self.last_text_state.clone()
             && self.last_render.is_some_and(|t| t.elapsed() >= IDLE_REFRESH_INTERVAL)
         {
-            self.update_text(&text, x, y, caret_h, bg_argb);
+            self.update_text(&text, x, y, caret_h, bg_argb, padding_x, padding_y, opacity_percent);
         }
         self.pump_messages();
     }

@@ -1,25 +1,33 @@
 //! Shared text popup geometry and color policy for preview and runtime.
 
-pub const WIDTH: f32 = 36.0;
-pub const HEIGHT: f32 = 28.0;
 pub const RADIUS: f32 = 8.0;
 pub const FONT_SIZE: f32 = 14.0;
+pub const FONT_LINE_HEIGHT: f32 = 17.0;
 pub const FALLBACK_BG_ARGB: u32 = 0xFF454B55;
 pub const FONT_FAMILY: &str = "Segoe UI";
-pub const FONT_LINE_OFFSET: f32 = -1.0;
 pub const TEXT: u32 = 0xFAF8F7;
 pub const CAPS_TEXT: u32 = 0xF2B84B;
 
-/// Return the configured ARGB fill; zero means the opaque fallback.
-pub fn background(config_argb: u32) -> u32 {
-    if config_argb == 0 {
-        FALLBACK_BG_ARGB
-    } else {
-        config_argb
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisualSpec {
+    pub width: f32,
+    pub height: f32,
+    pub opacity: f32,
+}
+
+pub fn visual_spec(text_width: f32, font_height: f32, padding_x: u32, padding_y: u32, opacity_percent: u32) -> VisualSpec {
+    VisualSpec {
+        width: text_width + 2.0 * padding_x.min(256) as f32,
+        height: font_height + 2.0 * padding_y.min(256) as f32,
+        opacity: opacity_percent.min(100) as f32 / 100.0,
     }
 }
 
-/// Convert 0xAARRGGBB to Win32 COLORREF (0x00BBGGRR).
+/// Return the configured RGB fill; zero means the fallback color.
+pub fn background(config_argb: u32) -> u32 {
+    if config_argb == 0 { FALLBACK_BG_ARGB } else { 0xff00_0000 | (config_argb & 0x00ff_ffff) }
+}
+
 pub fn argb_to_colorref(argb: u32) -> u32 {
     ((argb & 0x0000_00ff) << 16) | (argb & 0x0000_ff00) | ((argb >> 16) & 0x0000_00ff)
 }
@@ -29,13 +37,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn background_keeps_status_alpha_and_uses_fallback_for_off() {
-        assert_eq!(background(0xDD12_3456), 0xDD12_3456);
+    fn popup_spec_includes_padding_and_opacity() {
+        let spec = visual_spec(12.0, FONT_SIZE, 10, 6, 87);
+        assert_eq!((spec.width, spec.height, spec.opacity), (32.0, 26.0, 0.87));
+        assert_eq!(visual_spec(12.0, FONT_SIZE, 0, 0, 150).opacity, 1.0);
+    }
+
+    #[test]
+    fn background_uses_fallback_and_keeps_status_rgb() {
         assert_eq!(background(0), FALLBACK_BG_ARGB);
+        assert_eq!(background(0x5512_3456), 0xff12_3456);
     }
 
     #[test]
     fn argb_channels_convert_to_colorref_order() {
-        assert_eq!(argb_to_colorref(0xFF11_2233), 0x0033_2211);
+        assert_eq!(argb_to_colorref(0xff11_2233), 0x0033_2211);
     }
 }

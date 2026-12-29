@@ -38,11 +38,15 @@ default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edi
 "winword.exe" = ["uia_selection", "uia_empty_edit"]
 
 [text_popup]
+enable = true            # 文字浮窗开关（独立于 caret）
 # 文字浮窗相对 caret 的逻辑像素偏移（按 96 DPI）
 offset_x = 12
 offset_y = -14
 # 显示时长（毫秒）
 duration_ms = 900
+padding_x = 10            # 文字左右内边距（逻辑 px）
+padding_y = 6             # 文字上下内边距（逻辑 px）
+opacity_percent = 87      # 浮窗整体不透明度（0–100）
 
 [autoswitch]
 enable = true          # 自动切换初始开关（运行时可用托盘菜单切换）
