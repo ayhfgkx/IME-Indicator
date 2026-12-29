@@ -86,6 +86,7 @@ struct WakeState {
     last_activity_ms: AtomicU64,
     detector_sleeping: AtomicBool,
     activity_generation: AtomicU64,
+    focus_generation: Arc<AtomicU64>,
     detector_event: SyncEvent,
     shutdown_requested: AtomicBool,
     left_release: Mutex<LeftReleaseGate>,
@@ -99,6 +100,7 @@ impl WakeState {
             last_activity_ms: AtomicU64::new(unsafe { GetTickCount64() }),
             detector_sleeping: AtomicBool::new(false),
             activity_generation: AtomicU64::new(0),
+            focus_generation: Arc::new(AtomicU64::new(0)),
             detector_event: SyncEvent::new_auto_reset(),
             shutdown_requested: AtomicBool::new(false),
             left_release: Mutex::new(LeftReleaseGate::default()),
@@ -275,6 +277,15 @@ impl ActivityMonitor {
     /// Read-only snapshot used to suppress retries after any user or focus activity.
     pub fn activity_generation(&self) -> u64 {
         self.wake.activity_generation.load(Ordering::Acquire)
+    }
+
+    /// 前台和焦点 WinEvent 的代数，不受普通键鼠活动影响。
+    pub fn focus_generation(&self) -> u64 {
+        self.wake.focus_generation.load(Ordering::Acquire)
+    }
+
+    pub fn focus_generation_shared(&self) -> Arc<AtomicU64> {
+        self.wake.focus_generation.clone()
     }
 
     /// 检测线程进入休眠等待
@@ -527,13 +538,31 @@ extern "system" fn win_event_proc(
     _id_event_thread: u32,
     _event_time: u32,
 ) {
-    notify_from_thread_local();
+    LOCAL_WAKE.with(|cell| {
+        if let Some(ref wake) = *cell.borrow() {
+            wake.focus_generation.fetch_add(1, Ordering::AcqRel);
+            wake.notify_activity();
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn focus_generation_ignores_ordinary_activity() {
+        let wake = Arc::new(WakeState::new());
+        LOCAL_WAKE.with(|cell| *cell.borrow_mut() = Some(wake.clone()));
+        wake.notify_activity();
+        assert_eq!(wake.focus_generation.load(Ordering::Acquire), 0);
+        win_event_proc(HWINEVENTHOOK::default(), EVENT_OBJECT_FOCUS, HWND::default(), 0, 0, 0, 0);
+        assert_eq!(wake.focus_generation.load(Ordering::Acquire), 1);
+        win_event_proc(HWINEVENTHOOK::default(), EVENT_SYSTEM_FOREGROUND, HWND::default(), 0, 0, 0, 0);
+        assert_eq!(wake.focus_generation.load(Ordering::Acquire), 2);
+        LOCAL_WAKE.with(|cell| *cell.borrow_mut() = None);
+    }
 
     #[test]
     fn wake_state_idle_and_notify_resets_idle() {

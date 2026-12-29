@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
+mod async_caret;
 mod autostart;
 mod caret_detector;
 mod config;
+mod diagnostics;
 mod dpi;
 mod gui;
 mod i18n;
@@ -27,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use log::debug;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HWND, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
@@ -37,12 +39,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, LoadIconW, HICON, IDI_APPLICATION,
 };
 
-use caret_detector::{CaretDetector, CaretPos, DetectionSource};
+use async_caret::{AsyncCaret, Request, ResultItem, SnapshotKey};
+use caret_detector::{CaretPos, DetectionSource};
 use config::SwitchMethod;
 use idle_wake::{ActivityMonitor, WaitOutcome};
 use ime_detector::{ImeDetector, LangCode};
-use ime_switcher::AutoSwitcher;
-use logger::log_slow_detail;
+use ime_switcher::{AutoSwitcher, SwitchOutcome};
 use overlay::{GdiplusGuard, IndicatorOverlay};
 use tray::{TrayActions, TrayManager};
 use win_ctx::{caps_lock_on, exe_dir, ForegroundSnapshot};
@@ -263,21 +265,26 @@ struct DetectorWorker {
     shared: Arc<SharedState>,
     monitor: Arc<ActivityMonitor>,
     watcher: ConfigWatcher,
-    caret_detector: CaretDetector,
+    caret_detector: AsyncCaret,
+    caret_result: Option<ResultItem>,
+    caret_request_id: u64,
+    caret_applied_id: u64,
+    caret_last_request: Option<Instant>,
+    caret_profile_visible_id: u64,
     caret_overlay: IndicatorOverlay,
     popup_overlay: IndicatorOverlay,
+    diagnostics_overlay: diagnostics::DiagnosticOverlay,
+    ime_detail: String,
+    ime_state_unconfirmed: bool,
     popup_signature: Option<(isize, String)>,
     popup_deadline: Option<Instant>,
     popup_editable_focus: Option<isize>,
     ime_detector: ImeDetector,
-    set_activity_generation: Option<u64>,
-    ime_followup: Option<(Instant, isize, u32, u16, String, u64)>,
     switcher: AutoSwitcher,
     color: u32,
     current_lang: LangCode,
     fresh_caret_pos: Option<CaretPos>,
-    fresh_caret_sampled: bool,
-    caret_snapshot: Option<ForegroundSnapshot>,
+    caret_focus_generation: u64,
     last_log: (DetectionSource, Option<(i32, i32)>, bool, LangCode, String),
 }
 
@@ -296,25 +303,31 @@ impl DetectorWorker {
             watcher.cfg.text_popup.offset_x as f32,
             watcher.cfg.text_popup.offset_y as f32,
         );
+        let caret_detector = AsyncCaret::new(exe_dir(), monitor.focus_generation_shared());
         Self {
             shared,
             monitor,
             watcher,
-            caret_detector: CaretDetector::new(exe_dir()),
+            caret_detector,
+            caret_result: None,
+            caret_request_id: 0,
+            caret_applied_id: 0,
+            caret_last_request: None,
+            caret_profile_visible_id: 0,
             caret_overlay,
             popup_overlay,
+            diagnostics_overlay: diagnostics::DiagnosticOverlay::new(),
+            ime_detail: String::new(),
+            ime_state_unconfirmed: true,
             popup_signature: None,
             popup_deadline: None,
             popup_editable_focus: None,
             ime_detector: ImeDetector::new(),
-            set_activity_generation: None,
-            ime_followup: None,
             switcher: AutoSwitcher::new(),
             color: 0,
             current_lang: LangCode::EN,
             fresh_caret_pos: None,
-            fresh_caret_sampled: false,
-            caret_snapshot: None,
+            caret_focus_generation: 0,
             last_log: (
                 DetectionSource::None,
                 None,
@@ -331,9 +344,7 @@ impl DetectorWorker {
         if !self.watcher.refresh() {
             return;
         }
-        self.ime_detector.clear_set_readback();
-        self.set_activity_generation = None;
-        self.ime_followup = None;
+
         let cfg = &self.watcher.cfg;
         self.caret_overlay
             .update_style(cfg.caret.size, cfg.caret.offset_x, cfg.caret.offset_y);
@@ -362,6 +373,7 @@ impl DetectorWorker {
     /// A 段（100ms）：更新语言状态、自动切换与 caret 悬浮窗显隐
     fn tick_state(&mut self) {
         let cfg = &self.watcher.cfg;
+        let focus_generation = self.monitor.focus_generation();
         let snap = ForegroundSnapshot::capture();
         let elevated = snap.as_ref().is_some_and(|s| s.elevated);
         let elevated_changed = self
@@ -377,78 +389,43 @@ impl DetectorWorker {
             }
         }
 
-        let due_followup = match self.ime_followup.take() {
-            Some(pending) if Instant::now() >= pending.0 => Some(pending),
-            Some(pending) => {
-                self.ime_followup = Some(pending);
-                None
-            }
-            None => None,
-        };
-        let mut running_followup = false;
-        if let Some((_, fore, tid, langid, exe, generation)) = due_followup {
-            let fresh = snap.as_ref();
-            let identity_matches = fresh.is_some_and(|ctx| {
-                ctx.fore.0 as isize == fore
-                    && ctx.tid == tid
-                    && ctx.langid == langid
-                    && ctx.exe.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(&exe))
-            });
-            let rule_current = generation == self.watcher.last_gen
-                && config::generation() == generation
-                && cfg.autoswitch.method == SwitchMethod::ImeMessage
-                && self.shared.auto_switch.load(Ordering::SeqCst);
-            if identity_matches && rule_current {
-                let ctx = fresh.expect("identity_matches guarantees a snapshot");
-                if ime_switcher::supports_chinese_layout(ctx.primary_lang) {
-                    let matched = ctx.exe.as_deref().is_some_and(|name| cfg.autoswitch.allows(name));
-                    let target = cfg.autoswitch.default_is_zh() ^ matched;
-                    if self.switcher.begin_followup() {
-                        running_followup = true;
-                        debug!("[ime_switcher] 100ms 延迟第二次完整重解析：前台=0x{:x} tid={} LANGID=0x{:04x} 程序={}，重新解析规则并获取本次 IME HWND", ctx.fore.0 as usize, ctx.tid, ctx.langid, exe);
-                        if ime_switcher::apply_followup_message(ctx, target, generation, &self.shared.auto_switch, &self.monitor) {
-                            self.ime_detector.log_next_readback(target);
-                            self.set_activity_generation = Some(self.monitor.activity_generation());
-                            debug!("[ime_switcher] 延迟第二次完整重解析已送达，后续常规探测只读回读");
-                        } else {
-                            self.switcher.failed(ctx, self.monitor.activity_generation());
-                            debug!("[ime_switcher] 延迟第二次完整重解析失败，pending 已消费；仅保留活动代数守卫的一次普通失败重试");
-                        }
-                    }
-                } else {
-                    debug!("[ime_switcher] 延迟第二次重解析跳过：当前不是中文布局");
-                }
-            } else {
-                debug!("[ime_switcher] 延迟第二次重解析跳过：前台/tid/LANGID/程序、配置代数或自动切换状态已变化");
-            }
-        }
         let lang = self.ime_detector.detect(snap.as_ref());
-        if let Some(mismatch) = self.ime_detector.take_set_readback_mismatch() {
-            let set_generation = self.set_activity_generation.take();
-            if mismatch {
-                if let (Some(ctx), Some(set_generation)) = (snap.as_ref(), set_generation) {
-                    if ime_switcher::retry_after_fresh_readback(
-                        mismatch,
-                        set_generation,
-                        self.monitor.activity_generation(),
-                    ) {
-                        debug!("[ime_switcher] SET 后新鲜回读不符且无后续用户活动，安排有限重试");
-                        self.switcher.failed(ctx, set_generation);
-                    } else {
-                        debug!("[ime_switcher] SET 后检测到新鲜回读不符，但后续用户活动已变化；尊重用户状态，不重试");
-                    }
-                }
-            }
-        } else if !self.ime_detector.is_pending_readback() {
-            self.set_activity_generation = None;
-        }
+        let raw = self.ime_detector.raw_observation();
+        let diagnostic_key = snap.as_ref().map(|ctx| {
+            SnapshotKey::new(ctx, focus_generation, self.watcher.last_gen)
+        });
+        let diagnostic_caret = self.caret_result.as_ref().and_then(|result| {
+            let key = diagnostic_key.as_ref()?;
+            result.valid(key, Instant::now(), Duration::from_millis(500))
+                .then(|| result.probe.editable_pos())
+                .flatten()
+        });
+        let diagnostic = snap.as_ref()
+            .filter(|ctx| snapshot_current(Some(ctx)))
+            .filter(|_| focus_generation == self.monitor.focus_generation())
+            .filter(|_| self.watcher.last_gen == config::generation())
+            .map(|ctx| diagnostics::DiagnosticSnapshot {
+                foreground: ctx.fore,
+                focus: Some(ctx.focus_hwnd),
+                ime_hwnd: raw.map(|sample| sample.ime_hwnd).unwrap_or_default(),
+                open: raw.and_then(|sample| sample.open),
+                conversion: raw.and_then(|sample| sample.conv),
+                caret: diagnostic_caret,
+                detail: (!self.ime_detail.is_empty()).then_some(self.ime_detail.as_str()),
+            });
+        self.diagnostics_overlay.update(diagnostic.as_ref());
         self.current_lang = lang;
+        let caps = caps_lock_on();
         let display_lang = if !self.ime_detector.is_known() {
             self.ime_detector.cached_lang().unwrap_or(lang)
         } else {
             lang
         };
-        self.color = resolve_color(cfg, display_lang);
+        self.color = if self.ime_state_unconfirmed && !caps {
+            0xFF808080
+        } else {
+            resolve_color(cfg, display_lang)
+        };
         let exe = snap.as_ref().and_then(|s| s.exe.as_deref()).unwrap_or("");
         let auto = self.shared.auto_switch.load(Ordering::SeqCst);
         let key_toggle: Option<fn()> = match cfg.autoswitch.method {
@@ -459,71 +436,85 @@ impl DetectorWorker {
         self.monitor.set_left_release_tracking(auto && key_toggle.is_some());
 
         // 确定性 IME 消息先于 UIA 下发；上方常规状态读取作为本轮 SET 前状态。
-        let mut decided_before_probe = running_followup;
+        let mut decided_before_probe = false;
         let decision_generation = self.monitor.activity_generation();
-        if cfg.autoswitch.method == SwitchMethod::ImeMessage && !running_followup && let Some((target, ctx)) = self.switcher.update(
+        if cfg.autoswitch.method == SwitchMethod::ImeMessage && let Some((target, ctx)) = self.switcher.update(
             snap.as_ref(), auto,
             snap.as_ref().and_then(|s| s.exe.as_deref()).is_some_and(|e| cfg.autoswitch.allows(e)),
             cfg.autoswitch.default_is_zh(), autoswitch_signature(cfg), None,
             decision_generation,
         ) {
             decided_before_probe = true;
-            if snapshot_current(Some(ctx)) && ime_switcher::supports_chinese_layout(ctx.primary_lang) {
-                if ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch, &self.monitor, decision_generation) {
-                    if self.switcher.followup_available() {
-                        self.ime_followup = Some((Instant::now() + Duration::from_millis(100), ctx.fore.0 as isize, ctx.tid, ctx.langid, ctx.exe.clone().unwrap_or_default(), self.watcher.last_gen));
-                        debug!("[ime_switcher] 初次 IME 消息成功，排定100ms后一次完整重解析");
-                    }
-                    self.ime_detector.log_next_readback(target);
-                    self.set_activity_generation = Some(decision_generation);
-                } else {
-                    self.switcher.failed(ctx, decision_generation);
-                }
+            if snapshot_current(Some(ctx)) {
+                let outcome = ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch, &self.monitor, decision_generation);
+                self.ime_state_unconfirmed = true;
+                self.color = if caps { resolve_color(cfg, display_lang) } else { 0xFF808080 };
+                self.ime_detail = format!("Nova结果未确认/仅WM mirror：{}；Nova ascii_mode 无外部权威回读", switch_outcome_detail(outcome));
+                debug!("[ime_switcher] Nova WM mirror 未确认；不记录 readback target、不重试或 fallback，Caps Lock A 保留");
             } else {
                 self.switcher.failed(ctx, decision_generation);
             }
         }
 
-        let mut profile_a = None;
-        let probe = if cfg.caret.enable || cfg.text_popup.enable || auto {
-            let (methods, ime_comp_allowed) = caret_probe_args(cfg, snap.as_ref());
-            let profiling = logger::caret_profile_enabled();
-            let started = Instant::now();
-            let probe = self
-                .caret_detector
-                .probe(snap.as_ref(), methods, ime_comp_allowed);
-            if profiling {
-                profile_a = Some(started.elapsed().as_micros());
+        if focus_generation != self.caret_focus_generation {
+            self.caret_result = None;
+            self.popup_signature = None;
+            self.popup_deadline = None;
+            self.popup_editable_focus = None;
+            self.caret_overlay.set_visible(false);
+            self.popup_overlay.set_visible(false);
+        }
+        let key = snap.as_ref().map(|s| SnapshotKey::new(s, focus_generation, self.watcher.last_gen));
+        if let Some(result) = self.caret_detector.poll() {
+            if result.request.id > self.caret_applied_id
+                && self.caret_result.as_ref().is_none_or(|current| result.request.id > current.request.id)
+            {
+                self.caret_result = Some(result);
             }
-            log_slow_detail(
-                "A 段 probe",
-                started,
-                || format!("程序={exe} 来源={}", probe.source.as_str()),
-            );
-            Some(probe)
-        } else {
-            None
-        };
-
-        let snapshot_valid = snapshot_current(snap.as_ref());
-        if let (Some(us), Some(p)) = (profile_a, probe.as_ref()) {
-            logger::log_caret_profile("A", us, exe, p.source.as_str(), p.pos.is_some() && !p.held,
-                if p.readonly_doc { "readonly" } else { "unknown" }, snapshot_valid);
+        }
+        let snapshot_valid = snapshot_current(snap.as_ref())
+            && focus_generation == self.monitor.focus_generation()
+            && self.watcher.last_gen == config::generation();
+        let now = Instant::now();
+        if (cfg.caret.enable || cfg.text_popup.enable || auto) && snapshot_valid
+            && self.caret_last_request.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(50))
+        {
+            if let Some(key) = key.clone() {
+                let (methods, ime_comp_allowed) = caret_probe_args(cfg, snap.as_ref());
+                let request_id = self.caret_request_id.wrapping_add(1);
+                if self.caret_detector.submit(Request { key, id: request_id, requested: now,
+                    methods: methods.to_vec(), ime_comp_allowed }) {
+                    self.caret_request_id = request_id;
+                    self.caret_last_request = Some(now);
+                }
+            }
+        }
+        let probe = self.caret_result.as_ref().filter(|result| {
+            snapshot_valid && key.as_ref().is_some_and(|key| result.valid(key, now, Duration::from_millis(500)))
+        }).map(|result| result.probe);
+        if probe.is_none() {
+            self.caret_result = None;
+            self.caret_overlay.set_visible(false);
+            self.popup_overlay.set_visible(false);
         }
         if !snapshot_valid {
             debug!("[ime_switcher] 耗时探测后前台、焦点或布局变化，丢弃本拍");
             self.ime_detector = ImeDetector::new();
             self.monitor.set_left_release_tracking(false);
             self.fresh_caret_pos = None;
-            self.fresh_caret_sampled = false;
-            self.caret_snapshot = None;
             self.caret_overlay.set_visible(false);
             self.popup_overlay.set_visible(false);
+            self.diagnostics_overlay.pump_messages();
             return;
         }
 
-        self.fresh_caret_sampled = probe.is_some();
-        let editable_pos = probe.as_ref().and_then(|p| p.editable_pos());
+        let editable_pos = probe.as_ref().and_then(|p| {
+            if p.held && focus_generation != self.caret_focus_generation {
+                None
+            } else {
+                p.editable_pos()
+            }
+        });
         let source = probe.as_ref().map_or(DetectionSource::None, |p| p.source);
         let readonly = probe.as_ref().is_some_and(|p| p.readonly_doc);
         let raw_xy = probe.as_ref().and_then(|p| p.pos).map(|p| (p.0, p.1));
@@ -550,7 +541,7 @@ impl DetectorWorker {
                 app_matches,
                 cfg.autoswitch.default_is_zh(),
                 autoswitch_signature(cfg),
-                probe.as_ref().and_then(|p| p.editable_focus()),
+                probe.as_ref().and_then(|p| p.editable_focus()).map(|h| HWND(h as *mut _)),
                 post_decision_generation,
             )
         };
@@ -559,47 +550,56 @@ impl DetectorWorker {
             if !still_current {
                 debug!("[ime_switcher] 前台或焦点已变化，取消过期决策");
                 self.switcher.failed(ctx, post_decision_generation);
-            } else if !ime_switcher::supports_chinese_layout(ctx.primary_lang) {
-                // 自动切换只处理中文布局下的中文/英文；英文布局保持英文，其他布局不改写。
             } else if let Some(toggle) = key_toggle {
                 self.monitor.post_on_left_release(
                     ime_switcher::make_toggle_task(target, ctx, self.watcher.last_gen, self.shared.auto_switch.clone(), toggle),
                 );
             } else {
                 let current = self.ime_detector.is_fresh().then_some(lang);
-                debug!("[ime_switcher] 前台=0x{:x} 焦点=0x{:x} 程序={:?} LANGID=0x{:04x} 本拍检测={current:?} 目标={}（后续常规探测为只读回读）", ctx.fore.0 as usize, ctx.focus_hwnd.0 as usize, ctx.exe, ctx.langid, if target { "zh" } else { "en" });
-                if ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch, &self.monitor, post_decision_generation) {
-                    self.ime_detector.log_next_readback(target);
-                    self.set_activity_generation = Some(post_decision_generation);
-                    if cfg.autoswitch.method == SwitchMethod::ImeMessage && !running_followup && self.switcher.followup_available() {
-                        self.ime_followup = Some((Instant::now() + Duration::from_millis(100), ctx.fore.0 as isize, ctx.tid, ctx.langid, ctx.exe.clone().unwrap_or_default(), self.watcher.last_gen));
-                        debug!("[ime_switcher] 初次 IME 消息成功，排定100ms后一次完整重解析");
-                    }
-                } else {
-                    self.switcher.failed(ctx, post_decision_generation);
-                }
+                debug!("[ime_switcher] 前台=0x{:x} 焦点=0x{:x} 程序={:?} LANGID=0x{:04x} 本拍检测={current:?} 请求目标={}", ctx.fore.0 as usize, ctx.focus_hwnd.0 as usize, ctx.exe, ctx.langid, if target { "zh" } else { "en" });
+                let outcome = ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch, &self.monitor, post_decision_generation);
+                self.ime_state_unconfirmed = true;
+                self.color = if caps { resolve_color(cfg, display_lang) } else { 0xFF808080 };
+                self.ime_detail = format!("Nova结果未确认/仅WM mirror：{}；Nova ascii_mode 无外部权威回读", switch_outcome_detail(outcome));
+                debug!("[ime_switcher] Nova WM mirror 未确认；不记录 readback target、不重试或 fallback，Caps Lock A 保留");
             }
         }
 
+        if !snapshot_current(snap.as_ref()) || focus_generation != self.monitor.focus_generation()
+            || self.watcher.last_gen != config::generation()
+            || self.caret_result.as_ref().is_some_and(|r| Instant::now().duration_since(r.request.requested) > Duration::from_millis(500))
+        {
+            self.caret_result = None;
+            self.caret_overlay.set_visible(false);
+            self.popup_overlay.set_visible(false);
+            self.diagnostics_overlay.pump_messages();
+            return;
+        }
+        if let Some(result) = self.caret_result.as_ref() {
+            self.caret_applied_id = self.caret_applied_id.max(result.request.id);
+        }
         let should_caret = cfg.caret.enable && editable_pos.is_some() && self.color != 0;
+        if should_caret {
+            if let Some((x, y, h)) = editable_pos { self.caret_overlay.update(x, y, self.color, h); }
+        }
         self.caret_overlay.set_visible(should_caret);
         self.fresh_caret_pos = if should_cache_caret_position(cfg.caret.enable, cfg.text_popup.enable) { editable_pos } else { None };
-        let caps = caps_lock_on();
-        self.caret_snapshot = snap;
-        if !popup_state_known(self.ime_detector.is_known(), self.ime_detector.is_pending_readback(), caps) {
+        self.caret_focus_generation = focus_generation;
+        if !popup_state_known(self.ime_detector.is_known() && !self.ime_state_unconfirmed, self.ime_detector.is_pending_readback(), caps, editable_pos.is_some()) {
             self.popup_overlay.set_visible(false);
+            self.diagnostics_overlay.pump_messages();
             return;
         }
 
         // Keep the window focus for the existing popup signature; separately track editable focus
         // so repeat mode can detect entering an edit control even when the window HWND is unchanged.
         let popup_focus = if cfg.text_popup.enable {
-            probe.as_ref().and_then(|p| p.focus_hwnd)
+            probe.as_ref().and_then(|p| p.focus).map(|h| HWND(h as *mut _))
         } else {
             None
         };
         let popup_editable_focus = if cfg.text_popup.enable {
-            probe.as_ref().and_then(|p| p.editable_focus())
+            probe.as_ref().and_then(|p| p.editable_focus()).map(|h| HWND(h as *mut _))
         } else {
             None
         };
@@ -609,7 +609,7 @@ impl DetectorWorker {
             self.popup_editable_focus = editable_focus_id;
             if entered_focus && let Some(edit_focus) = popup_editable_focus {
                 let focus = popup_focus.unwrap_or(edit_focus);
-                let label = popup_label(self.current_lang, caps);
+                let label = popup_label(self.current_lang, caps, self.ime_state_unconfirmed);
                 self.popup_signature = Some((focus.0 as isize, label.to_string()));
                 self.popup_deadline = Some(Instant::now() + Duration::from_millis(cfg.text_popup.duration_ms));
             }
@@ -617,7 +617,7 @@ impl DetectorWorker {
             self.popup_editable_focus = None;
         }
         if let Some(focus) = popup_focus {
-            let signature = (focus.0 as isize, popup_label(self.current_lang, caps).to_string());
+            let signature = (focus.0 as isize, popup_label(self.current_lang, caps, self.ime_state_unconfirmed).to_string());
             if self.popup_signature.as_ref().is_some_and(|(hwnd, _)| *hwnd != signature.0) {
                 self.popup_overlay.set_visible(false);
                 self.popup_deadline = None;
@@ -629,8 +629,20 @@ impl DetectorWorker {
                     self.popup_deadline = Some(Instant::now() + Duration::from_millis(cfg.text_popup.duration_ms));
                 }
                 if self.popup_deadline.is_some_and(|deadline| Instant::now() < deadline) {
-                    self.popup_overlay.update_text(&signature.1, x, y, h, self.color, cfg.text_popup.font_size, cfg.text_popup.padding_x, cfg.text_popup.padding_y, cfg.text_popup.opacity_percent);
+                    self.popup_overlay.update_text(&signature.1, x, y, h, if self.ime_state_unconfirmed && !caps { 0xFF808080 } else { self.color }, cfg.text_popup.font_size, cfg.text_popup.padding_x, cfg.text_popup.padding_y, cfg.text_popup.opacity_percent);
                     self.popup_overlay.set_visible(true);
+                    if logger::caret_profile_enabled() {
+                        if let Some(result) = self.caret_result.as_ref() {
+                            if result.request.id != self.caret_profile_visible_id {
+                                self.caret_profile_visible_id = result.request.id;
+                                debug!("[caret-profile] id={} request→ready={}us request→popup-visible={}us source={}",
+                                    result.request.id,
+                                    result.completed.duration_since(result.request.requested).as_micros(),
+                                    Instant::now().duration_since(result.request.requested).as_micros(),
+                                    result.probe.source.as_str());
+                            }
+                        }
+                    }
                 } else {
                     self.popup_overlay.set_visible(false);
                 }
@@ -642,61 +654,28 @@ impl DetectorWorker {
             self.popup_deadline = None;
             self.popup_overlay.set_visible(false);
         }
-
+        self.diagnostics_overlay.pump_messages();
     }
 
-    /// B 段（50ms）：复用 A 段同拍结果或按需补探光标位置，驱动悬浮窗渲染与消息排空
+    /// B 段（50ms）：消费后台结果，并在任何焦点或配置变化时清除旧画面。
     fn tick_caret(&mut self) {
-        let popup_active = self.popup_signature.is_some() && self.popup_deadline.is_some_and(|d| Instant::now() < d);
-        if self.caret_overlay.is_visible() || popup_active {
-            let snap = ForegroundSnapshot::capture();
-            let valid = snapshots_match(self.caret_snapshot.as_ref(), snap.as_ref());
-            let sampled_by_a = std::mem::replace(&mut self.fresh_caret_sampled, false);
-            let mut profile_b = None;
-            let pos = if valid && sampled_by_a {
-                self.fresh_caret_pos.take()
-            } else if valid {
-                let (methods, ime_comp_allowed) = caret_probe_args(&self.watcher.cfg, snap.as_ref());
-                let profiling = logger::caret_profile_enabled();
-                let started = Instant::now();
-                let pos = self.caret_detector.detect_pos(snap.as_ref(), methods, ime_comp_allowed);
-                if profiling {
-                    profile_b = Some(started.elapsed().as_micros());
-                }
-                let exe = snap.as_ref().and_then(|s| s.exe.as_deref()).unwrap_or("");
-                log_slow_detail("B 段 detect_pos", started, || format!("程序={exe} 命中={}", pos.is_some()));
-                pos
-            } else {
-                None
-            };
-            let snapshot_valid = valid && snapshot_current(self.caret_snapshot.as_ref());
-            if let Some(us) = profile_b {
-                let exe = snap.as_ref().and_then(|s| s.exe.as_deref()).unwrap_or("");
-                logger::log_caret_profile("B", us, exe, "unknown", pos.is_some(), "unknown", snapshot_valid);
-            }
-            let pos = if snapshot_valid {
-                pos
-            } else {
-                debug!("[caret] B 段上下文变化，丢弃位置和旧显示");
-                self.fresh_caret_pos = None;
-                self.caret_snapshot = None;
-                self.caret_overlay.set_visible(false);
-                self.popup_overlay.set_visible(false);
-                None
-            };
-            if let Some((x, y, h)) = pos {
-                if self.caret_overlay.is_visible() { self.caret_overlay.update(x, y, self.color, h); }
-                if let Some((_, label)) = self.popup_signature.as_ref()
-                    && (self.ime_detector.is_known() || (label == "A" && caps_lock_on()))
-                    && self.popup_deadline.is_some_and(|d| Instant::now() < d)
-                {
-                    self.popup_overlay.update_text(label, x, y, h, self.color, self.watcher.cfg.text_popup.font_size, self.watcher.cfg.text_popup.padding_x, self.watcher.cfg.text_popup.padding_y, self.watcher.cfg.text_popup.opacity_percent);
-                    self.popup_overlay.set_visible(true);
-                }
-            } else if self.popup_signature.is_some() {
-                // A short position miss hides the popup but keeps the same-input signature.
-                self.popup_overlay.set_visible(false);
-            }
+        let current = ForegroundSnapshot::capture();
+        let valid = self.caret_result.as_ref().is_some_and(|result| {
+            current.as_ref().is_some_and(|snap| {
+                let key = SnapshotKey::new(snap, self.monitor.focus_generation(), config::generation());
+                result.valid(&key, Instant::now(), Duration::from_millis(500))
+                    && snapshot_current(Some(snap))
+                    && key.focus_generation == self.monitor.focus_generation()
+                    && key.config_generation == config::generation()
+            })
+        });
+        if !valid {
+            self.caret_result = None;
+            self.fresh_caret_pos = None;
+            self.caret_overlay.set_visible(false);
+            self.popup_overlay.set_visible(false);
+        } else if let Some((x, y, h)) = self.fresh_caret_pos {
+            if self.caret_overlay.is_visible() { self.caret_overlay.update(x, y, self.color, h); }
         }
         if self.popup_deadline.is_some_and(|d| Instant::now() >= d) {
             self.popup_deadline = None;
@@ -704,6 +683,7 @@ impl DetectorWorker {
         }
         self.caret_overlay.pump_messages();
         self.popup_overlay.pump_messages();
+        self.diagnostics_overlay.pump_messages();
     }
 }
 
@@ -722,13 +702,24 @@ fn should_cache_caret_position(caret_enabled: bool, popup_enabled: bool) -> bool
     caret_enabled || popup_enabled
 }
 
-fn popup_state_known(language_known: bool, pending_readback: bool, caps: bool) -> bool {
-    caps || (language_known && !pending_readback)
+fn switch_outcome_detail(outcome: SwitchOutcome) -> &'static str {
+    match outcome {
+        SwitchOutcome::NovaDeliveredUnconfirmed => "Nova消息已发送但未确认",
+        SwitchOutcome::UnavailableBeforeSend => "Nova不可用，发送前终止",
+        SwitchOutcome::CancelledBeforeSend => "发送前因上下文变化取消",
+        SwitchOutcome::DeliveryUnknown => "Nova投递结果未知",
+    }
 }
 
-fn popup_label(lang: LangCode, caps_lock: bool) -> &'static str {
+fn popup_state_known(language_known: bool, pending_readback: bool, caps: bool, has_caret: bool) -> bool {
+    caps || has_caret || (language_known && !pending_readback)
+}
+
+fn popup_label(lang: LangCode, caps_lock: bool, unconfirmed: bool) -> &'static str {
     if caps_lock {
         "A"
+    } else if unconfirmed {
+        "?"
     } else {
         match lang.as_str() {
             "zh" => "中",
@@ -768,22 +759,11 @@ fn caret_probe_args<'a>(
         DetectionSource::UiaSelection,
         DetectionSource::UiaEmptyEdit,
     ];
-    const CHROME_FAST: [DetectionSource; 2] = [
-        DetectionSource::GuiInfo,
-        DetectionSource::MsaaCaret,
-    ];
-
     let exe = snap.and_then(|s| s.exe.as_deref()).unwrap_or("");
     let allowed = cfg.ime_comp.allows(exe);
     let explicit_alma_rule = cfg.caret_methods.keys().any(|key| key.eq_ignore_ascii_case("alma.exe"));
     let default = cfg.caret_methods.get("default").map(Vec::as_slice).unwrap_or(&[]);
-    let has_exe_override = cfg.caret_methods.keys().any(|key| key.eq_ignore_ascii_case(exe));
-    let methods = if exe.eq_ignore_ascii_case("chrome.exe")
-        && !has_exe_override
-        && default == &DEFAULT[..]
-    {
-        &CHROME_FAST
-    } else if exe.eq_ignore_ascii_case("alma.exe")
+    let methods = if exe.eq_ignore_ascii_case("alma.exe")
         && allowed
         && !explicit_alma_rule
         && default == &DEFAULT[..]
@@ -807,10 +787,13 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
             Duration::from_millis(worker.watcher.cfg.poll.caret_track_interval_ms);
 
         if !shared.foreground_elevated.load(Ordering::Relaxed)
+            && !worker.watcher.cfg.caret.enable
+            && !worker.watcher.cfg.text_popup.enable
+            && !shared.auto_switch.load(Ordering::SeqCst)
             && monitor.is_idle(IDLE_THRESHOLD_MS)
         {
-            let mut timeout = worker.caret_overlay.idle_wait_timeout_ms();
-            for deadline in [worker.popup_deadline, worker.ime_followup.as_ref().map(|pending| pending.0)].into_iter().flatten() {
+            let mut timeout = worker.caret_overlay.idle_wait_timeout_ms().min(80);
+            for deadline in [worker.popup_deadline].into_iter().flatten() {
                 let remaining = deadline.saturating_duration_since(Instant::now()).as_millis();
                 timeout = timeout.min(u32::try_from(remaining).unwrap_or(u32::MAX).max(1));
             }
@@ -825,13 +808,12 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
                     worker.caret_overlay.refresh_if_needed();
                     let now = Instant::now();
                     let popup_due = worker.popup_deadline.is_some_and(|deadline| now >= deadline);
-                    let followup_due = worker.ime_followup.as_ref().is_some_and(|pending| now >= pending.0);
                     if popup_due {
                         worker.popup_deadline = None;
                         worker.popup_overlay.set_visible(false);
                     }
                     worker.popup_overlay.pump_messages();
-                    if popup_due || followup_due {
+                    if popup_due {
                         worker.tick_state();
                         next_state = Instant::now() + state_interval;
                     }
@@ -844,13 +826,9 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
         if now >= next_state {
             worker.tick_state();
             now = Instant::now();
-            if worker.ime_followup.as_ref().is_some_and(|pending| now >= pending.0) {
-                next_state = now;
-            } else {
-                next_state += state_interval;
-                if next_state <= now {
-                    next_state = now + state_interval;
-                }
+            next_state += state_interval;
+            if next_state <= now {
+                next_state = now + state_interval;
             }
         }
         if now >= next_caret {
@@ -861,7 +839,7 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
                 next_caret = now + caret_track_interval;
             }
         }
-        let next_wake = next_state.min(next_caret);
+        let next_wake = next_state.min(next_caret).min(now + Duration::from_millis(80));
         if next_wake > now {
             thread::sleep(next_wake - now);
         }
@@ -902,7 +880,8 @@ fn set_dpi_awareness() {
 
 #[cfg(test)]
 mod popup_signature_tests {
-    use super::{popup_focus_entered, popup_signature_changed, popup_state_known, should_cache_caret_position, snapshots_match};
+    use super::{popup_focus_entered, popup_label, popup_signature_changed, popup_state_known, should_cache_caret_position, snapshots_match};
+    use crate::ime_detector::LangCode;
     use crate::win_ctx::ForegroundSnapshot;
     use windows::Win32::Foundation::HWND;
 
@@ -958,6 +937,19 @@ mod popup_signature_tests {
     }
 
     #[test]
+    fn chrome_preserves_configured_fallback_and_override() {
+        use crate::caret_detector::DetectionSource::{GuiInfo, MsaaCaret, UiaSelection};
+        let mut cfg = crate::config::Config::default();
+        let snap = ForegroundSnapshot { exe: Some("chrome.exe".into()), ..snapshot() };
+        let (methods, _) = super::caret_probe_args(&cfg, Some(&snap));
+        assert_eq!(methods, cfg.caret_methods_for("chrome.exe"));
+        assert!(methods.contains(&UiaSelection));
+        cfg.caret_methods.insert("chrome.exe".into(), vec![MsaaCaret, GuiInfo]);
+        let (methods, _) = super::caret_probe_args(&cfg, Some(&snap));
+        assert_eq!(methods, &[MsaaCaret, GuiInfo]);
+    }
+
+    #[test]
     fn position_requires_same_foreground_focus_layout_and_thread() {
         let old = snapshot();
         let mut now = old.clone();
@@ -992,11 +984,20 @@ mod popup_signature_tests {
 
     #[test]
     fn caps_popup_is_independent_and_pending_hides_language() {
-        assert!(popup_state_known(false, true, true));
-        assert!(!popup_state_known(false, true, false));
-        assert!(!popup_state_known(true, true, false));
-        assert!(popup_state_known(true, false, false));
-        assert!(popup_state_known(false, false, true));
+        assert!(popup_state_known(false, true, true, false));
+        assert!(!popup_state_known(false, true, false, false));
+        assert!(!popup_state_known(true, true, false, false));
+        assert!(popup_state_known(true, false, false, false));
+        assert!(popup_state_known(false, false, true, false));
+        assert!(popup_state_known(false, true, false, true));
+    }
+
+    #[test]
+    fn unconfirmed_nova_popup_shows_unknown_and_caps_remains_a() {
+        assert_eq!(popup_label(LangCode::EN, false, true), "?");
+        assert_eq!(popup_label(LangCode::ZH, false, true), "?");
+        assert_eq!(popup_label(LangCode::EN, true, true), "A");
+        assert_eq!(popup_label(LangCode::EN, false, false), "英");
     }
 
     #[test]

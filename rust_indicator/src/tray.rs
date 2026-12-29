@@ -35,6 +35,7 @@ const IDM_ABOUT: u32 = 1003;
 const IDM_EXIT: u32 = 1004;
 const IDM_TOGGLE_AUTO: u32 = 1007;
 const IDM_TOGGLE_AUTOSTART: u32 = 1008;
+const IDM_TOGGLE_DIAGNOSTICS: u32 = 1009;
 
 /// 托盘外部依赖注入（切断托盘 UI 对业务/自启实现模块的直接静态依赖）
 pub struct TrayActions {
@@ -302,6 +303,7 @@ unsafe extern "system" fn window_proc(
                     let prev = actions.auto_switch.load(Ordering::SeqCst);
                     actions.auto_switch.store(!prev, Ordering::SeqCst);
                 }
+                IDM_TOGGLE_DIAGNOSTICS => { crate::diagnostics::toggle(); }
                 IDM_TOGGLE_AUTOSTART => {
                     if let Err(e) = (actions.toggle_autostart)() {
                         log::error!("切换开机自启失败：{e}");
@@ -351,6 +353,13 @@ fn show_context_menu(hwnd: HWND, actions: &TrayActions) {
         MF_STRING
     };
     append(auto_flags, IDM_TOGGLE_AUTO, s.menu_auto_switch);
+
+    let diagnostics_flags = if crate::diagnostics::enabled() {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    append(diagnostics_flags, IDM_TOGGLE_DIAGNOSTICS, s.menu_diagnostics);
 
     let autostart_flags = if (actions.autostart_enabled)() {
         MF_STRING | MF_CHECKED

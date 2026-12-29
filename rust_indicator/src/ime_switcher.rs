@@ -3,219 +3,82 @@
 //! 自动状态按前台程序、输入布局和规则配置变化触发。IME 消息方式直接设置目标；
 //! Shift / Ctrl+Space 是翻转操作，因此执行前必须重新探测真实状态。
 
+#[path = "nova_control.rs"]
+pub(crate) mod nova_control;
 use log::debug;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYEVENTF_KEYUP,
+    GetKeyboardLayout, KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_CONTROL, VK_SHIFT, VK_SPACE,
 };
 use crate::idle_wake::ActivityMonitor;
 use crate::ime_detector::LangCode;
-use crate::win_ctx::{
-    send_message_timeout, ForegroundSnapshot, IMC_GETCONVERSIONMODE, IMC_SETCONVERSIONMODE,
-    IMC_SETOPENSTATUS, WM_IME_CONTROL,
-};
+use crate::win_ctx::ForegroundSnapshot;
 
-const IME_SWITCH_TIMEOUT_MS: u32 = 80;
 const CHINESE_PRIMARY_LANG: u16 = 0x004;
 
-/// 每次前台程序、输入布局或规则配置变化时决策一次；同一程序内手动切换不会被轮询反复覆盖。
+/// 每次前台程序、输入布局或规则配置变化时只决策一次。
 pub struct AutoSwitcher {
     last_key: Option<(String, usize, u32, usize, u16, u64)>,
     covered_focus: Option<usize>,
-    retry_focus: Option<usize>,
-    retry_generation: Option<u64>,
-    attempts: u8,
-    followup_attempted: bool,
 }
 
-const MAX_ATTEMPTS: u8 = 3;
-
 impl AutoSwitcher {
-    pub const fn new() -> Self {
-        Self { last_key: None, covered_focus: None, retry_focus: None, retry_generation: None, attempts: 0, followup_attempted: false }
-    }
+    pub const fn new() -> Self { Self { last_key: None, covered_focus: None } }
 
-    pub fn update<'a>(
-        &mut self,
-        snap: Option<&'a ForegroundSnapshot>,
-        enabled: bool,
-        matched: bool,
-        default_is_zh: bool,
-        rule_generation: u64,
-        editable_focus: Option<HWND>,
-        activity_generation: u64,
-    ) -> Option<(bool, &'a ForegroundSnapshot)> {
-        if !enabled {
-            *self = Self::new();
-            return None;
-        }
-        // 短暂丢失窗口/进程名不是一次新的前台进入，也不能据此应用默认规则。
+    pub fn update<'a>(&mut self, snap: Option<&'a ForegroundSnapshot>, enabled: bool, matched: bool, default_is_zh: bool, rule_generation: u64, editable_focus: Option<HWND>, _activity_generation: u64) -> Option<(bool, &'a ForegroundSnapshot)> {
+        if !enabled { *self = Self::new(); return None; }
         let ctx = snap?;
         let exe = ctx.exe.as_ref()?.to_lowercase();
-        let key = (
-            exe,
-            ctx.fore.0 as usize,
-            ctx.tid,
-            ctx.ime_focus_hwnd.0 as usize,
-            ctx.langid,
-            rule_generation,
-        );
+        let key = (exe, ctx.fore.0 as usize, ctx.tid, ctx.ime_focus_hwnd.0 as usize, ctx.langid, rule_generation);
         let editable = editable_focus.map(|hwnd| hwnd.0 as usize);
         let changed = self.last_key.as_ref() != Some(&key);
         let entered = editable.is_some() && editable != self.covered_focus;
-        let focus = ctx.focus_hwnd.0 as usize;
-        let retry = self.retry_focus == Some(focus)
-            && self.retry_generation == Some(activity_generation)
-            && self.attempts < MAX_ATTEMPTS;
-        if changed || entered {
-            self.attempts = 0;
-            self.followup_attempted = false;
-            self.retry_focus = None;
-            self.retry_generation = None;
-        } else if self.retry_focus.is_some() && !retry {
-            self.retry_focus = None;
-            self.retry_generation = None;
-        }
         self.last_key = Some(key);
-        // 前台决策覆盖当前 HWND，即使首拍漏探，恢复时也不能再覆盖手动切换。
-        if changed || entered {
-            self.covered_focus = editable.or(Some(focus));
-        }
-        if !changed && !entered && !retry {
-            return None;
-        }
-        self.attempts += 1;
-        self.retry_focus = None;
-        self.retry_generation = None;
+        if changed || entered { self.covered_focus = editable.or(Some(ctx.focus_hwnd.0 as usize)); }
+        if !changed && !entered { return None; }
         debug!("[ime_switcher] 决策 前台=0x{:x} 可编辑焦点={editable:?} 前台或规则变化={changed} 进入编辑焦点={entered}", ctx.fore.0 as usize);
-
-        // 在中文布局上，true 表示中文原生态，false 表示英文。
-        let target_native = target_is_native(default_is_zh, matched);
-        Some((target_native, ctx))
+        Some((target_is_native(default_is_zh, matched), ctx))
     }
 
-    /// 记录唯一一次成功初始写入后的延迟跟进，和普通失败重试共享三次预算。
-    pub fn followup_available(&self) -> bool {
-        self.attempts == 1 && !self.followup_attempted
-    }
+    /// 保留调用点兼容；失败不触发自动重发。
+    pub fn failed(&mut self, _ctx: &ForegroundSnapshot, _baseline_generation: u64) {}
+}
 
-    pub fn begin_followup(&mut self) -> bool {
-        if self.followup_attempted || self.attempts >= MAX_ATTEMPTS {
-            return false;
-        }
-        self.followup_attempted = true;
-        self.attempts += 1;
-        true
-    }
+fn target_is_native(default_is_zh: bool, matched: bool) -> bool { default_is_zh ^ matched }
 
-    pub fn failed(&mut self, ctx: &ForegroundSnapshot, baseline_generation: u64) {
-        if self.attempts < MAX_ATTEMPTS {
-            self.retry_focus = Some(ctx.focus_hwnd.0 as usize);
-            self.retry_generation = Some(baseline_generation);
-            debug!("[ime_switcher] 失败，允许短暂重试 {}/{}", self.attempts, MAX_ATTEMPTS);
-        } else {
-            debug!("[ime_switcher] 已达重试上限 {MAX_ATTEMPTS}");
-        }
+pub fn supports_chinese_layout(primary_lang: u16) -> bool { primary_lang == CHINESE_PRIMARY_LANG }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchOutcome { NovaDeliveredUnconfirmed, UnavailableBeforeSend, CancelledBeforeSend, DeliveryUnknown }
+
+fn nova_outcome(result: nova_control::NovaControlResult) -> SwitchOutcome {
+    use nova_control::NovaControlResult::*;
+    match result {
+        DeliveredUnconfirmed => SwitchOutcome::NovaDeliveredUnconfirmed,
+        Unavailable => SwitchOutcome::UnavailableBeforeSend,
+        Cancelled | TimedOutOrFailed => SwitchOutcome::DeliveryUnknown,
     }
 }
 
-pub(super) fn retry_after_fresh_readback(
-    mismatch: bool,
-    set_generation: u64,
-    current_generation: u64,
-) -> bool {
-    mismatch && set_generation == current_generation
+fn dispatch_if_valid(valid: impl FnOnce() -> bool, send: impl FnOnce() -> SwitchOutcome) -> SwitchOutcome {
+    if valid() { send() } else { SwitchOutcome::CancelledBeforeSend }
 }
 
-fn target_is_native(default_is_zh: bool, matched: bool) -> bool {
-    // 命中名单后反转默认状态：中文默认 + 命中 => 英文，英文默认 + 命中 => 中文。
-    default_is_zh ^ matched
-}
-
-/// 自动切换只改写中文输入布局；英文已是英文状态，日/韩等其他布局保持原样。
-pub fn supports_chinese_layout(primary_lang: u16) -> bool {
-    primary_lang == CHINESE_PRIMARY_LANG
-}
-
-fn ime_ctl(ime_wnd: HWND, imc: usize, value: usize) -> Option<usize> {
-    let result = send_message_timeout(ime_wnd, WM_IME_CONTROL, imc, value as isize, IME_SWITCH_TIMEOUT_MS);
-    debug!("[ime_switcher] IME hwnd=0x{:x} 命令=0x{imc:x} 参数=0x{value:x} {} 返回={result:?}", ime_wnd.0 as usize, if result.is_some() { "已送达" } else { "超时或错误" });
-    result
-}
-
-fn generic_wm_set(ime_wnd: HWND, native: bool, valid: &dyn Fn() -> bool) -> bool {
-    if !native {
-        return valid() && ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 0).is_some();
-    }
-    let Some(conv) = ime_ctl(ime_wnd, IMC_GETCONVERSIONMODE, 0) else { return false; };
-    let desired_conv = (conv & !1usize) | 1;
-    valid()
-        && ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 1).is_some()
-        && valid()
-        && ime_ctl(ime_wnd, IMC_SETCONVERSIONMODE, desired_conv).is_some()
-}
-
-fn kbl_wm_set(ime_wnd: HWND, native: bool, valid: &dyn Fn() -> bool) -> bool {
-    let Some(conv) = ime_ctl(ime_wnd, IMC_GETCONVERSIONMODE, 0) else { return false; };
-    let desired_conv = (conv & !1usize) | usize::from(native);
-    valid()
-        && ime_ctl(ime_wnd, IMC_SETCONVERSIONMODE, desired_conv).is_some()
-        && valid()
-        && ime_ctl(ime_wnd, IMC_SETOPENSTATUS, usize::from(native)).is_some()
-}
-
-/// Generic IME writes follow TypePilot ordering; only Nova fallback uses KBL ordering.
-pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool, generation: u64, enabled: &std::sync::atomic::AtomicBool, monitor: &ActivityMonitor, expected_generation: u64) -> bool {
-    apply_ime_message_inner(ctx, native, generation, enabled, monitor, Some(expected_generation), false)
-}
-
-pub fn apply_followup_message(ctx: &ForegroundSnapshot, native: bool, generation: u64, enabled: &std::sync::atomic::AtomicBool, monitor: &ActivityMonitor) -> bool {
-    let Some(fresh) = ForegroundSnapshot::capture() else { return false; };
-    let same_context = fresh.fore == ctx.fore
-        && fresh.tid == ctx.tid
-        && fresh.langid == ctx.langid
-        && fresh.exe.as_deref().zip(ctx.exe.as_deref()).is_some_and(|(now, expected)| now.eq_ignore_ascii_case(expected));
-    if !same_context || !supports_chinese_layout(fresh.primary_lang) { return false; }
-    apply_ime_message_inner(&fresh, native, generation, enabled, monitor, None, true)
-}
-
-fn apply_ime_message_inner(ctx: &ForegroundSnapshot, native: bool, generation: u64, enabled: &std::sync::atomic::AtomicBool, monitor: &ActivityMonitor, expected_generation: Option<u64>, followup: bool) -> bool {
-    let valid = || {
-        let context_current = if expected_generation.is_some() {
-            crate::snapshot_current(Some(ctx))
-        } else {
-            ForegroundSnapshot::capture().is_some_and(|now| {
-                now.fore == ctx.fore
-                    && now.tid == ctx.tid
-                    && now.langid == ctx.langid
-                    && now.exe.as_deref().is_some_and(|name| {
-                        ctx.exe.as_deref().is_some_and(|expected| name.eq_ignore_ascii_case(expected))
-                    })
-            })
-        };
-        expected_generation.is_none_or(|expected| monitor.activity_generation() == expected)
-            && crate::config::generation() == generation
-            && enabled.load(std::sync::atomic::Ordering::SeqCst)
-            && context_current
-    };
-    let ime_wnd = ctx.default_ime_wnd();
-    if ime_wnd.0.is_null() {
-        debug!("[ime_switcher] 无默认 IME 窗口，未发送");
-        return false;
-    }
-    let delivered = if !valid() {
-        debug!("[ime_switcher] 下发前上下文、活动或配置变化，取消");
-        false
-    } else {
-        if followup {
-            kbl_wm_set(ime_wnd, native, &valid)
-        } else {
-            generic_wm_set(ime_wnd, native, &valid)
-        }
-    };
-    debug!("[ime_switcher] IME hwnd=0x{:x} SET target={} {}（需新鲜 readback 确认）", ime_wnd.0 as usize, if native { "zh" } else { "en" }, if delivered { "命令已送达" } else { "未完成（上下文变化或消息超时/错误）" });
-    delivered
+/// `ime` 是用户当前指定的 Nova direct-message 路径；其他 IME 暂不下发。
+pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool, generation: u64, enabled: &std::sync::atomic::AtomicBool, monitor: &ActivityMonitor, expected_generation: u64) -> SwitchOutcome {
+    let hkl = unsafe { GetKeyboardLayout(ctx.tid) }.0 as usize;
+    if hkl == 0 { return SwitchOutcome::CancelledBeforeSend; }
+    let valid = || monitor.activity_generation() == expected_generation
+        && crate::config::generation() == generation
+        && enabled.load(std::sync::atomic::Ordering::SeqCst)
+        && crate::snapshot_current(Some(ctx))
+        && unsafe { GetKeyboardLayout(ctx.tid) }.0 as usize == hkl;
+    if !valid() { return SwitchOutcome::CancelledBeforeSend; }
+    let result = nova_control::set_native(native, 0, &valid);
+    let outcome = nova_outcome(result);
+    debug!("[ime_switcher] Nova WM_COMMAND target={} outcome={outcome:?}（已送达未确认；超时或上下文变化为状态未知）", if native { "zh" } else { "en" });
+    outcome
 }
 
 /// 按键翻转方式只在实测语言尚未达到目标时发送按键。
@@ -285,10 +148,7 @@ pub fn make_toggle_task(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        retry_after_fresh_readback, supports_chinese_layout, target_is_native, toggle_needed,
-        AutoSwitcher,
-    };
+    use super::{supports_chinese_layout, target_is_native, toggle_needed, AutoSwitcher};
     use crate::ime_detector::LangCode;
     use crate::win_ctx::ForegroundSnapshot;
     use windows::Win32::Foundation::HWND;
@@ -308,6 +168,26 @@ mod tests {
             langid: primary_lang,
             primary_lang,
         }
+    }
+
+    #[test]
+    fn nova_results_are_unconfirmed_or_unknown_and_never_fallback() {
+        use super::{nova_outcome, nova_control::NovaControlResult as Result, SwitchOutcome};
+        assert_eq!(nova_outcome(Result::DeliveredUnconfirmed), SwitchOutcome::NovaDeliveredUnconfirmed);
+        assert_eq!(nova_outcome(Result::TimedOutOrFailed), SwitchOutcome::DeliveryUnknown);
+        assert_eq!(nova_outcome(Result::Cancelled), SwitchOutcome::DeliveryUnknown);
+        assert_eq!(nova_outcome(Result::Unavailable), SwitchOutcome::UnavailableBeforeSend);
+    }
+
+    #[test]
+    fn stale_activity_prevents_send_and_sender_runs_once() {
+        use super::{dispatch_if_valid, SwitchOutcome};
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        assert_eq!(dispatch_if_valid(|| false, || { calls.set(calls.get() + 1); SwitchOutcome::NovaDeliveredUnconfirmed }), SwitchOutcome::CancelledBeforeSend);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(dispatch_if_valid(|| true, || { calls.set(calls.get() + 1); SwitchOutcome::NovaDeliveredUnconfirmed }), SwitchOutcome::NovaDeliveredUnconfirmed);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
@@ -371,40 +251,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_decisions_retry_only_within_limit_and_same_focus() {
-        let mut state = AutoSwitcher::new();
-        let mut app = snapshot("chrome.exe", 4);
-        app.fore = HWND(10usize as *mut _);
-        app.focus_hwnd = HWND(20usize as *mut _);
-        for _ in 0..3 {
-            assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
-            state.failed(&app, 0);
-        }
-        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
-        app.fore = HWND(11usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
-        state.failed(&app, 0);
-        app.focus_hwnd = HWND(21usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
-        app.focus_hwnd = HWND(20usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
-    }
-
-    #[test]
-    fn activity_change_cancels_pending_retry_but_new_context_can_decide() {
-        let mut state = AutoSwitcher::new();
-        let mut app = snapshot("editor.exe", 4);
-        app.fore = HWND(10usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 7).is_some());
-        state.failed(&app, 7);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 8).is_none());
-        assert!(state.update(Some(&app), true, false, true, 1, None, 8).is_none());
-
-        app.fore = HWND(11usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 8).is_some());
-    }
-
-    #[test]
     fn successful_decision_does_not_override_manual_changes() {
         let mut state = AutoSwitcher::new();
         let app = snapshot("editor.exe", 4);
@@ -415,41 +261,6 @@ mod tests {
         assert!(state.update(Some(&app), true, false, true, 1, focus, 0).is_none());
         assert!(state.update(Some(&app), false, false, true, 1, focus, 0).is_none());
         assert!(state.update(Some(&app), true, false, true, 1, focus, 0).is_some());
-    }
-
-    #[test]
-    fn only_fresh_mismatch_without_activity_allows_retry() {
-        assert!(retry_after_fresh_readback(true, 7, 7));
-        assert!(!retry_after_fresh_readback(true, 7, 8));
-        assert!(!retry_after_fresh_readback(false, 7, 7));
-    }
-
-    #[test]
-    fn successful_readback_and_attempt_limit_do_not_retry() {
-        let mut state = AutoSwitcher::new();
-        let app = snapshot("editor.exe", 4);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
-        state.failed(&app, 0);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
-        state.failed(&app, 0);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
-        state.failed(&app, 0);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
-        state.failed(&app, 0);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
-    }
-
-    #[test]
-    fn ime_focus_change_clears_retry_context() {
-        let mut state = AutoSwitcher::new();
-        let mut app = snapshot("editor.exe", 4);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
-        state.failed(&app, 0);
-        app.ime_focus_hwnd = HWND(9usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
-        state.failed(&app, 0);
-        assert!(state.update(Some(&app), true, false, true, 2, None, 0).is_some());
-        assert!(state.update(Some(&app), false, false, true, 2, None, 0).is_none());
     }
 
     #[test]

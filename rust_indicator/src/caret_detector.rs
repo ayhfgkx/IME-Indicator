@@ -165,6 +165,11 @@ impl CaretDetector {
         }
     }
 
+    /// 焦点事件可能发生在同一 HWND 内，不能沿用旧控件的保持位置。
+    pub fn clear_hold(&mut self) {
+        self.last_gui_hold = None;
+    }
+
     /// 仅探测位置（供 B 段 50ms 追踪刷新使用，无需重跑只读文档外部日志）
     pub fn detect_pos(
         &mut self,

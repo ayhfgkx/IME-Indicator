@@ -56,6 +56,14 @@ impl LangCode {
     }
 }
 
+/// 本拍只读 WM 镜像；None 表示无窗口、未查询或超时/错误，不证明 Nova ascii_mode。
+#[derive(Clone, Copy, Debug)]
+pub struct RawImeObservation {
+    pub ime_hwnd: HWND,
+    pub open: Option<usize>,
+    pub conv: Option<usize>,
+}
+
 /// 输入语言探测器（检测线程独占持有，内置基础布局缓存与连续超时防抖）
 pub struct ImeDetector {
     /// 防抖键：前台窗口、输入焦点和键盘布局，任一变化即重置防抖
@@ -76,6 +84,7 @@ pub struct ImeDetector {
     known: bool,
     fresh: bool,
     last_raw: Option<(usize, Option<usize>, Option<usize>)>,
+    current_raw: Option<RawImeObservation>,
     log_next_readback: Option<bool>,
     pending_readback: bool,
     set_readback_mismatch: Option<bool>,
@@ -98,6 +107,7 @@ impl ImeDetector {
             known: false,
             fresh: false,
             last_raw: None,
+            current_raw: None,
             log_next_readback: None,
             pending_readback: false,
             set_readback_mismatch: None,
@@ -121,9 +131,12 @@ impl ImeDetector {
         self.set_readback_mismatch = None;
     }
     pub fn cached_lang(&self) -> Option<LangCode> { self.last_good }
+    /// Returns only the most recent detect call's sample; never sends a message.
+    pub fn raw_observation(&self) -> Option<RawImeObservation> { self.current_raw }
 
     /// 探测当前前台窗口的实际输入语言（所有 IME 的英文态统一归为 LangCode::EN）
     pub fn detect(&mut self, snap: Option<&ForegroundSnapshot>) -> LangCode {
+        self.current_raw = None;
         self.known = false;
         self.fresh = false;
         let Some(ctx) = snap else {
@@ -161,10 +174,13 @@ impl ImeDetector {
 
         let ime_hwnd = ctx.default_ime_wnd();
         let (open, conv) = read_ime_raw(ime_hwnd);
+        if !ime_hwnd.0.is_null() {
+            self.current_raw = Some(RawImeObservation { ime_hwnd, open, conv });
+        }
         let raw = (ime_hwnd.0 as usize, open, conv);
         let gui_info = (ctx.gui_info_ok, ctx.raw_focus_hwnd.0 as usize, ctx.caret_hwnd.0 as usize, ctx.active_hwnd.0 as usize);
         if self.log_next_readback.is_some() || self.last_raw != Some(raw) || self.last_gui_info != gui_info {
-            log::debug!("[ime_detector] 只读状态 前台=0x{:x} 焦点=0x{:x} ime_focus_hwnd=0x{:x} gui_info_ok={} hwndFocus=0x{:x} hwndCaret=0x{:x} hwndActive=0x{:x} IME窗口=0x{:x} LANGID=0x{:04x} open={open:?} conversion={conv:?}（None=超时/错误；0 是有效值）", ctx.fore.0 as usize, ctx.focus_hwnd.0 as usize, ctx.ime_focus_hwnd.0 as usize, gui_info.0, gui_info.1, gui_info.2, gui_info.3, raw.0, ctx.langid);
+            log::debug!("[ime_detector] 只读 WM 镜像（仅观察，不代表 Nova ascii_mode）前台=0x{:x} 焦点=0x{:x} ime_focus_hwnd=0x{:x} gui_info_ok={} hwndFocus=0x{:x} hwndCaret=0x{:x} hwndActive=0x{:x} IME窗口=0x{:x} LANGID=0x{:04x} open={open:?} conversion={conv:?}（None=超时/错误或未查询；0 是有效值）", ctx.fore.0 as usize, ctx.focus_hwnd.0 as usize, ctx.ime_focus_hwnd.0 as usize, gui_info.0, gui_info.1, gui_info.2, gui_info.3, raw.0, ctx.langid);
             self.last_raw = Some(raw);
             self.last_gui_info = gui_info;
         }
