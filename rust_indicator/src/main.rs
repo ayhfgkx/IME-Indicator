@@ -810,7 +810,7 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
             && monitor.is_idle(IDLE_THRESHOLD_MS)
         {
             let mut timeout = worker.caret_overlay.idle_wait_timeout_ms();
-            for deadline in [worker.popup_deadline, worker.ime_followup.map(|pending| pending.0)].into_iter().flatten() {
+            for deadline in [worker.popup_deadline, worker.ime_followup.as_ref().map(|pending| pending.0)].into_iter().flatten() {
                 let remaining = deadline.saturating_duration_since(Instant::now()).as_millis();
                 timeout = timeout.min(u32::try_from(remaining).unwrap_or(u32::MAX).max(1));
             }
@@ -825,7 +825,7 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
                     worker.caret_overlay.refresh_if_needed();
                     let now = Instant::now();
                     let popup_due = worker.popup_deadline.is_some_and(|deadline| now >= deadline);
-                    let followup_due = worker.ime_followup.is_some_and(|pending| now >= pending.0);
+                    let followup_due = worker.ime_followup.as_ref().is_some_and(|pending| now >= pending.0);
                     if popup_due {
                         worker.popup_deadline = None;
                         worker.popup_overlay.set_visible(false);
@@ -844,7 +844,7 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
         if now >= next_state {
             worker.tick_state();
             now = Instant::now();
-            if worker.ime_followup.is_some_and(|pending| now >= pending.0) {
+            if worker.ime_followup.as_ref().is_some_and(|pending| now >= pending.0) {
                 next_state = now;
             } else {
                 next_state += state_interval;
