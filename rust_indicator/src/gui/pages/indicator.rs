@@ -89,6 +89,13 @@ pub fn render(
                 }
             });
             ui.column().w_fill().gap(6).disabled(!draft.text_popup.enable).children(|ui| {
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.text(strings.field_popup_repeat_on_focus).text_sm().muted();
+                    ui.spacer();
+                    if ui.switch(&mut draft.text_popup.repeat_on_focus, "").aria_label(strings.field_popup_repeat_on_focus).changed() {
+                        change.discrete = true;
+                    }
+                });
                 for (label, value) in [(strings.field_popup_x, &mut draft.text_popup.offset_x), (strings.field_popup_y, &mut draft.text_popup.offset_y)] {
                     ui.row().w_fill().gap(6).children(|ui| {
                         ui.text(label).text_sm().muted().w(62);

@@ -91,13 +91,10 @@ impl CaretProbe {
         (!self.readonly_doc).then_some(self.pos).flatten()
     }
 
-    /// 处于可编辑输入位置时的焦点句柄
+    /// 只有实际探测到可编辑 caret（或有效保持位置）时，焦点句柄才代表输入焦点。
+    /// 普通按钮等非编辑控件也有 `focus_hwnd`，不能仅凭窗口焦点判定为输入框。
     pub fn editable_focus(&self) -> Option<HWND> {
-        if self.editable_pos().is_some() {
-            self.focus_hwnd
-        } else {
-            None
-        }
+        self.editable_pos().and_then(|_| self.focus_hwnd)
     }
 }
 
@@ -751,5 +748,47 @@ fn element_is_readonly(el: &IUIAutomationElement, default_readonly: bool) -> boo
             }
         }
         default_readonly
+    }
+}
+
+#[cfg(test)]
+mod editable_focus_tests {
+    use super::{CaretProbe, DetectionSource};
+    use windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn ordinary_window_focus_is_not_an_editable_focus() {
+        let focus = HWND::default();
+        let probe = CaretProbe {
+            pos: None,
+            source: DetectionSource::None,
+            readonly_doc: false,
+            focus_hwnd: Some(focus),
+        };
+        assert!(probe.editable_focus().is_none());
+    }
+
+    #[test]
+    fn editable_caret_hit_preserves_its_focus_identity() {
+        let focus = HWND::default();
+        let probe = CaretProbe {
+            pos: Some((10, 20, 18)),
+            source: DetectionSource::GuiInfo,
+            readonly_doc: false,
+            focus_hwnd: Some(focus),
+        };
+        assert_eq!(probe.editable_focus(), Some(focus));
+    }
+
+    #[test]
+    fn readonly_document_is_not_an_editable_focus() {
+        let focus = HWND::default();
+        let probe = CaretProbe {
+            pos: Some((10, 20, 18)),
+            source: DetectionSource::UiaSelection,
+            readonly_doc: true,
+            focus_hwnd: Some(focus),
+        };
+        assert!(probe.editable_focus().is_none());
     }
 }

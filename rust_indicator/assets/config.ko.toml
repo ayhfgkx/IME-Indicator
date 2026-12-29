@@ -48,6 +48,7 @@ font_size = 14             # 글자 크기(논리 px, 8–48)
 padding_x = 10            # 텍스트 좌우 여백(논리 px)
 padding_y = 6             # 텍스트 상하 여백(논리 px)
 opacity_percent = 87      # 팝업 전체 불투명도(0–100)
+repeat_on_focus = false # 입력 칸으로 돌아올 때마다 다시 알림
 
 [autoswitch]
 enable = true          # 자동 전환 초기 상태 (트레이 메뉴에서 전환 가능)

@@ -48,6 +48,7 @@ font_size = 14             # 文字サイズ（論理 px、8–48）
 padding_x = 10            # 左右の文字余白（論理 px）
 padding_y = 6             # 上下の文字余白（論理 px）
 opacity_percent = 87      # ポップアップ全体の不透明度（0–100）
+repeat_on_focus = false # 入力欄に戻るたびに再通知
 
 [autoswitch]
 enable = true          # 自動切替の初期状態（トレイメニューで切替可）

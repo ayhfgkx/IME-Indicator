@@ -48,6 +48,7 @@ font_size = 14             # 文字字号（逻辑 px，8–48）
 padding_x = 10            # 文字左右内边距（逻辑 px）
 padding_y = 6             # 文字上下内边距（逻辑 px）
 opacity_percent = 87      # 浮窗整体不透明度（0–100）
+repeat_on_focus = false # 切回可编辑输入框时再次提醒
 
 [autoswitch]
 enable = true          # 自动切换开关（运行时可用托盘菜单切换）

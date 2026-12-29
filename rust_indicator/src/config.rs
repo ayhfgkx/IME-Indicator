@@ -50,6 +50,7 @@ pub struct TextPopupConfig {
     pub padding_x: u32,
     pub padding_y: u32,
     pub opacity_percent: u32,
+    pub repeat_on_focus: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,7 +204,7 @@ impl Default for Config {
                 offset_x: 0.0,
                 offset_y: 0.0,
             },
-            text_popup: TextPopupConfig { enable: true, offset_x: 12, offset_y: -14, duration_ms: 900, font_size: 14, padding_x: 10, padding_y: 6, opacity_percent: 87 },
+            text_popup: TextPopupConfig { enable: true, offset_x: 12, offset_y: -14, duration_ms: 900, font_size: 14, padding_x: 10, padding_y: 6, opacity_percent: 87, repeat_on_focus: false },
             autoswitch: AutoswitchConfig {
                 enable: true,
                 default_state: "zh".to_string(),
@@ -522,6 +523,7 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
     apply("text_popup", "padding_x", &mut |v| parse_in_range(v, 0u32..=256, &mut config.text_popup.padding_x));
     apply("text_popup", "padding_y", &mut |v| parse_in_range(v, 0u32..=256, &mut config.text_popup.padding_y));
     apply("text_popup", "opacity_percent", &mut |v| parse_in_range(v, 0u32..=100, &mut config.text_popup.opacity_percent));
+    apply("text_popup", "repeat_on_focus", &mut |v| parse_bool(v, &mut config.text_popup.repeat_on_focus));
 
     apply("autoswitch", "enable", &mut |v| {
         parse_bool(v, &mut config.autoswitch.enable)
@@ -594,6 +596,7 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
             && section.get("padding_x").is_none_or(|v| v.as_str() == "10")
             && section.get("padding_y").is_none_or(|v| v.as_str() == "6")
             && section.get("opacity_percent").is_none_or(|v| v.as_str() == "87")
+            && section.get("repeat_on_focus").is_none_or(|v| v.as_str() == "false")
     });
     if old_popup_default {
         config.text_popup = Config::default().text_popup;
@@ -774,6 +777,7 @@ fn serialize_fixed_value(sec: &str, key: &str, cfg: &Config) -> Option<String> {
         ("text_popup", "padding_x") => Some(cfg.text_popup.padding_x.to_string()),
         ("text_popup", "padding_y") => Some(cfg.text_popup.padding_y.to_string()),
         ("text_popup", "opacity_percent") => Some(cfg.text_popup.opacity_percent.to_string()),
+        ("text_popup", "repeat_on_focus") => Some(cfg.text_popup.repeat_on_focus.to_string()),
         ("autoswitch", "enable") => Some(cfg.autoswitch.enable.to_string()),
         ("autoswitch", "default_state") => Some(quote_toml_str(&cfg.autoswitch.default_state)),
         ("autoswitch", "method") => Some(quote_toml_str(cfg.autoswitch.method.as_str())),
@@ -968,7 +972,7 @@ mod tests {
         poll.insert("state_interval_ms".to_string(), "200".to_string());
         user.insert("poll".to_string(), poll);
         let (merged, missing) = merge_template(&user, &HashMap::new(), Lang::Zh);
-        assert_eq!(missing, 29);
+        assert_eq!(missing, 30);
         assert!(merged.contains("state_interval_ms = 200"));
         assert!(merged.contains("caps = \"#a0a0a0dd\""));
         assert!(merged.contains("en = \"#0077ffdd\""));
@@ -997,7 +1001,7 @@ mod tests {
         );
         let user = HashMap::new();
         let (merged, missing) = merge_template(&user, &raw_dyn, Lang::Zh);
-        assert_eq!(missing, 25);
+        assert_eq!(missing, 26);
         assert!(merged.contains("# en = \"#0077ffdd\""));
         assert!(merged.contains("fr = \"#336699dd\""));
         assert!(!merged.contains("\nen = \"#0077ffdd\""));
@@ -1145,6 +1149,7 @@ mod tests {
         cfg.text_popup.padding_x = 18;
         cfg.text_popup.padding_y = 9;
         cfg.text_popup.opacity_percent = 63;
+        cfg.text_popup.repeat_on_focus = true;
         cfg.caret_methods.insert(
             "code.exe".to_string(),
             vec![DetectionSource::MsaaCaret, DetectionSource::GuiInfo],
@@ -1231,6 +1236,12 @@ mod tests {
         assert_eq!(preserved.text_popup.font_size, 21);
         assert_eq!(preserved.text_popup.padding_x, 16);
         assert_eq!(preserved.text_popup.opacity_percent, 63);
+
+        let repeated = "[text_popup]\noffset_x = 8\noffset_y = -48\nduration_ms = 900\nrepeat_on_focus = true\n";
+        let (preserved, _) = parse_and_repair(repeated);
+        assert_eq!(preserved.text_popup.offset_x, 8);
+        assert_eq!(preserved.text_popup.offset_y, -48);
+        assert!(preserved.text_popup.repeat_on_focus);
     }
 
     #[test]

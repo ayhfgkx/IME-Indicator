@@ -48,6 +48,7 @@ font_size = 14             # Text size in logical pixels (8–48)
 padding_x = 10            # Horizontal text padding in logical pixels
 padding_y = 6             # Vertical text padding in logical pixels
 opacity_percent = 87      # Overall popup opacity (0–100)
+repeat_on_focus = false # Remind again when focus returns to an editable field
 
 [autoswitch]
 enable = true          # Auto-switch state (toggleable via tray menu)

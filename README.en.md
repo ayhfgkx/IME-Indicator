@@ -10,7 +10,7 @@ A lightweight, real-time Windows input method and Caps Lock indicator. It displa
 
 ## Features
 
-When an editable caret is first detected, a brief `A`, `中`, or `英` popup appears nearby. Caret movement within the same focus only moves it; a state change shows it again. Configure its offset, duration, text size, padding, and opacity in `[text_popup]` or Settings.
+When an editable caret is first detected, a brief `A`, `中`, or `英` popup appears nearby. Caret movement within the same focus only moves it; a state change shows it again. Configure its offset, duration, text size, padding, and opacity in `[text_popup]` or Settings. You can also choose whether to show it again when focus returns to an input field in the same window.
 
 - **Multi-language & Caps Lock Indicator**: Customize indicator colors per language using ISO 639-1 codes (`en`, `zh`, `ja`, `ko`, `fr`, `de`, etc.), plus a high-priority `caps` color that overrides language colors when Caps Lock is active. Unconfigured or `"off"` states are hidden automatically.
 - **Caret Following**: Displays a colored dot near the text caret across Notepad, VS Code, Chrome, Windows Terminal, Zed, WeChat, and more.

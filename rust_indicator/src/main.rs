@@ -268,6 +268,7 @@ struct DetectorWorker {
     popup_overlay: IndicatorOverlay,
     popup_signature: Option<(isize, String)>,
     popup_deadline: Option<Instant>,
+    popup_editable_focus: Option<isize>,
     ime_detector: ImeDetector,
     switcher: AutoSwitcher,
     color: u32,
@@ -300,6 +301,7 @@ impl DetectorWorker {
             popup_overlay,
             popup_signature: None,
             popup_deadline: None,
+            popup_editable_focus: None,
             ime_detector: ImeDetector::new(),
             switcher: AutoSwitcher::new(),
             color: 0,
@@ -317,6 +319,7 @@ impl DetectorWorker {
 
     /// 检查配置版本号并在变更时热刷新 caret 悬浮窗样式
     fn sync_config(&mut self) {
+        let old_repeat_on_focus = self.watcher.cfg.text_popup.repeat_on_focus;
         if !self.watcher.refresh() {
             return;
         }
@@ -331,7 +334,17 @@ impl DetectorWorker {
         if !cfg.text_popup.enable {
             self.popup_signature = None;
             self.popup_deadline = None;
+            self.popup_editable_focus = None;
             self.popup_overlay.set_visible(false);
+        } else if !old_repeat_on_focus && cfg.text_popup.repeat_on_focus {
+            // Enabling repeat mode treats the next detector tick as a fresh focus entry.
+            self.popup_editable_focus = None;
+            self.popup_signature = None;
+            self.popup_deadline = None;
+            self.popup_overlay.set_visible(false);
+        } else if old_repeat_on_focus && !cfg.text_popup.repeat_on_focus {
+            // Turning repeat mode off stops future re-entry reminders but leaves a current popup alone.
+            self.popup_editable_focus = None;
         }
     }
 
@@ -425,30 +438,33 @@ impl DetectorWorker {
         let should_caret = cfg.caret.enable && editable_pos.is_some() && self.color != 0;
         self.caret_overlay.set_visible(should_caret);
 
-        // Keep the probe's focus HWND even on a brief position miss: movement/blink gaps in the same
-        // input control must not clear the popup signature and cause a duplicate trigger.
+        // Keep the window focus for the existing popup signature; separately track editable focus
+        // so repeat mode can detect entering an edit control even when the window HWND is unchanged.
         let popup_focus = if cfg.text_popup.enable {
-            probe
-                .as_ref()
-                .filter(|p| !p.readonly_doc)
-                .and_then(|p| p.focus_hwnd)
+            probe.as_ref().and_then(|p| p.focus_hwnd)
         } else {
             None
         };
+        let popup_editable_focus = if cfg.text_popup.enable {
+            probe.as_ref().and_then(|p| p.editable_focus())
+        } else {
+            None
+        };
+        if cfg.text_popup.repeat_on_focus {
+            let editable_focus_id = popup_editable_focus.map(|focus| focus.0 as isize);
+            let entered_focus = popup_focus_entered(self.popup_editable_focus, editable_focus_id);
+            self.popup_editable_focus = editable_focus_id;
+            if entered_focus && let Some(edit_focus) = popup_editable_focus {
+                let focus = popup_focus.unwrap_or(edit_focus);
+                let label = popup_label(self.current_lang, caps_lock_on());
+                self.popup_signature = Some((focus.0 as isize, label.to_string()));
+                self.popup_deadline = Some(Instant::now() + Duration::from_millis(cfg.text_popup.duration_ms));
+            }
+        } else {
+            self.popup_editable_focus = None;
+        }
         if let Some(focus) = popup_focus {
-            let lang = self.current_lang.as_str();
-            let label = if caps_lock_on() {
-                "A"
-            } else {
-                match lang {
-                    "zh" => "中",
-                    "ja" => "日",
-                    "ko" => "한",
-                    "en" => "英",
-                    _ => lang,
-                }
-            };
-            let signature = (focus.0 as isize, label.to_string());
+            let signature = (focus.0 as isize, popup_label(self.current_lang, caps_lock_on()).to_string());
             if self.popup_signature.as_ref().is_some_and(|(hwnd, _)| *hwnd != signature.0) {
                 self.popup_overlay.set_visible(false);
                 self.popup_deadline = None;
@@ -515,6 +531,19 @@ impl DetectorWorker {
         }
         self.caret_overlay.pump_messages();
         self.popup_overlay.pump_messages();
+    }
+}
+
+fn popup_label(lang: LangCode, caps_lock: bool) -> &'static str {
+    if caps_lock {
+        "A"
+    } else {
+        match lang.as_str() {
+            "zh" => "中",
+            "ja" => "日",
+            "ko" => "한",
+            _ => "英",
+        }
     }
 }
 
@@ -611,6 +640,11 @@ fn resolve_color(cfg: &config::Config, lang: LangCode) -> u32 {
         .unwrap_or(0)
 }
 
+/// Popup focus retriggers only when a real editable caret focus becomes active or changes.
+fn popup_focus_entered(previous: Option<isize>, current: Option<isize>) -> bool {
+    current.is_some() && current != previous
+}
+
 /// Popup signature intentionally excludes caret coordinates: caret movement repositions, not retriggers.
 fn popup_signature_changed(
     current: Option<&(isize, String)>,
@@ -631,7 +665,15 @@ fn set_dpi_awareness() {
 
 #[cfg(test)]
 mod popup_signature_tests {
-    use super::popup_signature_changed;
+    use super::{popup_focus_entered, popup_signature_changed};
+
+    #[test]
+    fn repeat_mode_requires_a_new_editable_focus_entry() {
+        assert!(popup_focus_entered(None, Some(100)));
+        assert!(!popup_focus_entered(Some(100), None));
+        assert!(!popup_focus_entered(Some(100), Some(100)));
+        assert!(popup_focus_entered(Some(100), Some(101)));
+    }
 
     #[test]
     fn popup_retriggers_only_for_focus_or_status_change() {
