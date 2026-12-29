@@ -39,8 +39,8 @@ default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edi
 
 [text_popup]
 # caret からのオフセット（96 DPI 基準の論理 px）
-offset_x = 8
-offset_y = -48
+offset_x = 12
+offset_y = -14
 # 表示時間（ミリ秒）
 duration_ms = 900
 

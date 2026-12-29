@@ -13,6 +13,7 @@ mod ime_switcher;
 mod ipc;
 mod logger;
 mod overlay;
+mod popup_visual;
 mod tray;
 mod updater;
 mod win_ctx;
@@ -456,7 +457,7 @@ impl DetectorWorker {
                     self.popup_deadline = Some(Instant::now() + Duration::from_millis(cfg.text_popup.duration_ms));
                 }
                 if self.popup_deadline.is_some_and(|deadline| Instant::now() < deadline) {
-                    self.popup_overlay.update_text(&signature.1, x, y, h);
+                    self.popup_overlay.update_text(&signature.1, x, y, h, self.color);
                     self.popup_overlay.set_visible(true);
                 } else {
                     self.popup_overlay.set_visible(false);
@@ -497,7 +498,7 @@ impl DetectorWorker {
                 if let Some((_, label)) = self.popup_signature.as_ref()
                     && self.popup_deadline.is_some_and(|d| Instant::now() < d)
                 {
-                    self.popup_overlay.update_text(label, x, y, h);
+                    self.popup_overlay.update_text(label, x, y, h, self.color);
                     self.popup_overlay.set_visible(true);
                 }
             } else if self.popup_signature.is_some() {

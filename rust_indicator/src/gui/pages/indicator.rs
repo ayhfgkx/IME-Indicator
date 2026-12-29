@@ -12,8 +12,6 @@ use super::super::preview_stage::{self, collect_lang_keys, CORE_LANGS};
 use super::super::theme::{argb_to_cpui, cpui_to_argb};
 use super::PageChange;
 
-const SIZE_SLIDER_RANGE: std::ops::RangeInclusive<f32> = 1.0..=24.0;
-const OFFSET_SLIDER_RANGE: std::ops::RangeInclusive<f32> = -32.0..=32.0;
 const DEFAULT_CUSTOM_COLOR: u32 = 0xDD8B_5CF6;
 /// 「指示器」页持久状态（切换标签页保留，点还原时重置缓存）
 pub struct State {
@@ -66,7 +64,7 @@ pub fn render(
         &mut state.preview_lang,
         strings,
     );
-    if drag.caret {
+    if drag.caret || drag.popup {
         change.continuous = true;
     }
 
@@ -125,7 +123,7 @@ pub fn render(
     change
 }
 
-/// 共用参数区块：头部启用开关 + 大小 / X / Y 三行 Slider 与 NumberInput
+/// 共用参数区块：头部启用开关 + 大小和 X/Y 偏移数值输入
 fn render_indicator_metrics(
     ui: &mut Ui<'_>,
     metrics: IndicatorMetrics<'_>,
@@ -146,50 +144,26 @@ fn render_indicator_metrics(
         .gap(8)
         .disabled(!*metrics.enable)
         .children(|ui| {
-            let rows = [
-                (strings.field_size, metrics.size, SIZE_SLIDER_RANGE, SIZE_RANGE),
-                (
-                    strings.field_offset_x,
-                    metrics.offset_x,
-                    OFFSET_SLIDER_RANGE,
-                    OFFSET_RANGE,
-                ),
-                (
-                    strings.field_offset_y,
-                    metrics.offset_y,
-                    OFFSET_SLIDER_RANGE,
-                    OFFSET_RANGE,
-                ),
-            ];
-            for (label, value, slider_range, input_range) in rows {
-                if render_metric_row(ui, label, value, slider_range, input_range) {
+            ui.row().w_fill().gap(8).children(|ui| {
+                ui.text(strings.field_size).text_sm().muted().w(56);
+                if ui.number_input(metrics.size, SIZE_RANGE).step(0.5).decimals(2).small().w(68).changed() {
                     change.continuous = true;
                 }
+            });
+            for (label, value) in [
+                (strings.field_offset_x, metrics.offset_x),
+                (strings.field_offset_y, metrics.offset_y),
+            ] {
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text(label).text_sm().muted().w(56);
+                    if ui.number_input(value, OFFSET_RANGE).step(0.5).decimals(2).small().w(68).changed() {
+                        change.continuous = true;
+                    }
+                });
             }
         });
 
     change
-}
-
-fn render_metric_row(
-    ui: &mut Ui<'_>,
-    label: &str,
-    value: &mut f32,
-    slider_range: std::ops::RangeInclusive<f32>,
-    input_range: std::ops::RangeInclusive<f32>,
-) -> bool {
-    ui.row().w_fill().gap(8).children(|ui| {
-        ui.text(label).text_sm().muted().w(56);
-        let slider_changed = ui.slider(value, slider_range).step(0.5).w_fill().changed();
-        let input_changed = ui
-            .number_input(value, input_range)
-            .step(0.5)
-            .decimals(2)
-            .small()
-            .w(68)
-            .changed();
-        slider_changed || input_changed
-    })
 }
 
 fn render_colors_card(

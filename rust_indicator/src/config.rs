@@ -197,7 +197,7 @@ impl Default for Config {
                 offset_x: 0.0,
                 offset_y: 0.0,
             },
-            text_popup: TextPopupConfig { offset_x: 8, offset_y: -48, duration_ms: 900 },
+            text_popup: TextPopupConfig { offset_x: 12, offset_y: -14, duration_ms: 900 },
             autoswitch: AutoswitchConfig {
                 enable: true,
                 enter: "native".to_string(),
@@ -554,6 +554,21 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
         if let Some(v) = sections.get(sec).and_then(|m| m.get(key)) {
             *dest = parse_str_list(v);
             valid_kv += 1;
+        }
+    }
+
+    // Migrate the immediately previous release's popup default to the new side-by-side placement.
+    // Exact full-default match only; customized offsets/duration are preserved.
+    let old_popup_default = sections.get("text_popup").is_some_and(|section| {
+        section.get("offset_x").is_some_and(|v| v.as_str() == "8")
+            && section.get("offset_y").is_some_and(|v| v.as_str() == "-48")
+            && section.get("duration_ms").is_some_and(|v| v.as_str() == "900")
+    });
+    if old_popup_default {
+        config.text_popup = Config::default().text_popup;
+        if let Some(section) = sections.get_mut("text_popup") {
+            section.remove("offset_x");
+            section.remove("offset_y");
         }
     }
 
@@ -1103,6 +1118,23 @@ mod tests {
             assert!(rep.is_none(), "{lang_code} 模板序列化往返不应触发修复");
             assert_eq!(p, lcfg);
         }
+    }
+
+    #[test]
+    fn test_popup_side_by_side_default_migration() {
+        let old_default = "[text_popup]\noffset_x = 8\noffset_y = -48\nduration_ms = 900\n";
+        let (migrated, repaired) = parse_and_repair(old_default);
+        assert_eq!(migrated.text_popup.offset_x, 12);
+        assert_eq!(migrated.text_popup.offset_y, -14);
+        assert!(repaired.is_some_and(|text| {
+            text.contains("offset_x = 12") && text.contains("offset_y = -14")
+        }));
+
+        let custom = "[text_popup]\noffset_x = 8\noffset_y = -48\nduration_ms = 1200\n";
+        let (preserved, _) = parse_and_repair(custom);
+        assert_eq!(preserved.text_popup.offset_x, 8);
+        assert_eq!(preserved.text_popup.offset_y, -48);
+        assert_eq!(preserved.text_popup.duration_ms, 1200);
     }
 
     #[test]

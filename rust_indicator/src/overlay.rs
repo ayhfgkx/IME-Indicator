@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateRoundRectRgn, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, FillRgn, GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+    GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, FW_NORMAL,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
 };
 use windows::Win32::Graphics::GdiPlus::{
     GdipCreateFromHDC, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::dpi::monitor_dpi;
+use crate::popup_visual;
 use crate::win_ctx::to_wide;
 
 /// 进程级 GDI+ 生命周期守护：全进程仅初始化与释放一次，避免每个窗口反复计数开关
@@ -98,7 +99,7 @@ pub struct IndicatorOverlay {
     last_bitmap: Option<BitmapKey>,
     last_pos: Option<(i32, i32)>,
     last_render: Option<Instant>,
-    last_text_state: Option<(String, i32, i32, i32)>,
+    last_text_state: Option<(String, i32, i32, i32, u32)>,
 }
 
 impl IndicatorOverlay {
@@ -294,13 +295,13 @@ impl IndicatorOverlay {
     }
 
     /// 更新为独立深色胶囊文本，使用与圆点相同的分层窗口和 DIB 提交路径。
-    pub fn update_text(&mut self, text: &str, x: i32, y: i32, caret_h: i32) {
+    pub fn update_text(&mut self, text: &str, x: i32, y: i32, caret_h: i32, bg_argb: u32) {
         if self.hwnd.0.is_null() || text.is_empty() {
             return;
         }
         let dpi = monitor_dpi(x, y) as f32 / 96.0;
-        let width = (36.0 * dpi).round().max(24.0) as i32;
-        let height = (28.0 * dpi).round().max(20.0) as i32;
+        let width = (popup_visual::WIDTH * dpi).round().max(24.0) as i32;
+        let height = (popup_visual::HEIGHT * dpi).round().max(20.0) as i32;
         let offset_x = (self.offset_x * dpi).round() as i32;
         let offset_y = (self.offset_y * dpi).round() as i32;
         let mut monitor = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -310,7 +311,7 @@ impl IndicatorOverlay {
         } else { RECT { left: 0, top: 0, right: 32767, bottom: 32767 } };
         let left = x.saturating_add(offset_x).clamp(bounds.left, (bounds.right - width).max(bounds.left));
         let top = y.saturating_add(caret_h).saturating_add(offset_y).clamp(bounds.top, (bounds.bottom - height).max(bounds.top));
-        let state = (text.to_owned(), x, y, caret_h);
+        let state = (text.to_owned(), x, y, caret_h, bg_argb);
         if self.last_text_state.as_ref() == Some(&state)
             && self.last_render.is_some_and(|t| t.elapsed() < IDLE_REFRESH_INTERVAL) { return; }
 
@@ -326,25 +327,64 @@ impl IndicatorOverlay {
             };
             let old = SelectObject(mem_dc, bitmap);
             if !bits.is_null() { std::ptr::write_bytes(bits.cast::<u8>(), 0, (width * height * 4) as usize); }
-            let region = CreateRoundRectRgn(0, 0, width, height, height, height);
-            let brush = CreateSolidBrush(COLORREF(0x0031_2A25));
-            if !region.is_invalid() && !brush.is_invalid() { let _ = FillRgn(mem_dc, region, brush); }
-            let mut rect = RECT { left: 1, top: 0, right: width - 1, bottom: height };
+            let bg = popup_visual::background(bg_argb);
+            let bg_alpha = bg >> 24;
+            let bg_r = (bg >> 16) & 255;
+            let bg_g = (bg >> 8) & 255;
+            let bg_b = bg & 255;
+            let radius = (popup_visual::RADIUS * dpi).round() as i32;
+            let line_offset = (popup_visual::FONT_LINE_OFFSET * dpi).round() as i32;
+            let mut rect = RECT {
+                left: 1,
+                top: line_offset,
+                right: width - 1,
+                bottom: height + line_offset,
+            };
             let mut wide = to_wide(text);
+            let text_len = text.encode_utf16().count();
+            let font_name = to_wide(popup_visual::FONT_FAMILY);
+            let font = CreateFontW(-(popup_visual::FONT_SIZE * dpi).round() as i32, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, 1, 0, 0, 4, 0, PCWSTR(font_name.as_ptr()));
+            let old_font = SelectObject(mem_dc, font);
+            let fg = if text == "A" { popup_visual::CAPS_TEXT } else { popup_visual::TEXT };
             let _ = SetBkMode(mem_dc, TRANSPARENT);
-            let _ = SetTextColor(mem_dc, COLORREF(if text == "A" { 0x004B_B8F2 } else { 0x00FA_F8F7 }));
-            let _ = DrawTextW(mem_dc, &mut wide, &mut rect, DRAW_TEXT_FORMAT(0x0001 | 0x0004 | 0x0020 | 0x0800));
+            let _ = SetTextColor(mem_dc, COLORREF(popup_visual::argb_to_colorref(0xff00_0000 | fg)));
+            let _ = DrawTextW(mem_dc, &mut wide[..text_len], &mut rect, DRAW_TEXT_FORMAT(0x0001 | 0x0004 | 0x0020 | 0x0800));
             if !bits.is_null() {
                 let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
-                for pixel in pixels { if *pixel & 0x00ff_ffff != 0 { *pixel |= 0xff00_0000; } }
+                let r = radius as f32;
+                let fg_r = (fg >> 16) & 255;
+                let fg_g = (fg >> 8) & 255;
+                let fg_b = fg & 255;
+                for py in 0..height {
+                    for px in 0..width {
+                        let mut covered = 0u32;
+                        for sy in 0..4 { for sx in 0..4 {
+                            let xx = px as f32 + (sx as f32 + 0.5) * 0.25;
+                            let yy = py as f32 + (sy as f32 + 0.5) * 0.25;
+                            let qx = xx.clamp(r, width as f32 - r);
+                            let qy = yy.clamp(r, height as f32 - r);
+                            if (xx - qx).powi(2) + (yy - qy).powi(2) <= r * r { covered += 1; }
+                        }}
+                        let shape_a = covered * 255 / 16;
+                        let index = (py * width + px) as usize;
+                        let raw = pixels[index];
+                        let tcov = (((raw & 255).saturating_mul(255) / fg_b.max(1)).min(255)
+                            .max((((raw >> 8) & 255).saturating_mul(255) / fg_g.max(1)).min(255))
+                            .max((((raw >> 16) & 255).saturating_mul(255) / fg_r.max(1)).min(255)) * shape_a / 255;
+                        let a = shape_a * bg_alpha / 255;
+                        let inv = 255 - tcov;
+                        let out_a = tcov + a * inv / 255;
+                        let channel = |f: u32, b: u32| ((f * tcov + b * a * inv / 255) / 255).min(out_a);
+                        pixels[index] = (out_a << 24) | (channel(fg_r, bg_r) << 16) | (channel(fg_g, bg_g) << 8) | channel(fg_b, bg_b);
+                    }
+                }
             }
+            if !font.is_invalid() { SelectObject(mem_dc, old_font); let _ = DeleteObject(font); }
             let dest = POINT { x: left, y: top };
             let size = SIZE { cx: width, cy: height };
             let src = POINT { x: 0, y: 0 };
             let blend = BlendFunction { blend_op: AC_SRC_OVER, blend_flags: 0, source_constant_alpha: 255, alpha_format: AC_SRC_ALPHA };
             let ok = UpdateLayeredWindow(self.hwnd, screen_dc, Some(&dest), Some(&size), mem_dc, Some(&src), COLORREF(0), Some(&blend as *const BlendFunction as *const _), ULW_ALPHA).is_ok();
-            if !brush.is_invalid() { let _ = DeleteObject(brush); }
-            if !region.is_invalid() { let _ = DeleteObject(region); }
             SelectObject(mem_dc, old); let _ = DeleteObject(bitmap); let _ = DeleteDC(mem_dc); let _ = ReleaseDC(None, screen_dc);
             if ok {
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -364,10 +404,10 @@ impl IndicatorOverlay {
         {
             self.update(x, y, color, caret_h);
         } else if self.shown
-            && let Some((text, x, y, caret_h)) = self.last_text_state.clone()
+            && let Some((text, x, y, caret_h, bg_argb)) = self.last_text_state.clone()
             && self.last_render.is_some_and(|t| t.elapsed() >= IDLE_REFRESH_INTERVAL)
         {
-            self.update_text(&text, x, y, caret_h);
+            self.update_text(&text, x, y, caret_h, bg_argb);
         }
         self.pump_messages();
     }
