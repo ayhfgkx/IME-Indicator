@@ -830,9 +830,9 @@ mod popup_signature_tests {
         let (methods, allowed) = super::caret_probe_args(&cfg, Some(&snap("alma.exe")));
         assert!(!allowed);
         assert_eq!(methods[2], crate::caret_detector::DetectionSource::UiaSelection);
+        let explicit = methods.to_vec();
 
         cfg.ime_comp.exclude.clear();
-        let explicit = methods.to_vec();
         cfg.caret_methods.insert("alma.exe".into(), explicit);
         let (methods, _) = super::caret_probe_args(&cfg, Some(&snap("alma.exe")));
         assert_eq!(methods[2], crate::caret_detector::DetectionSource::UiaSelection);
