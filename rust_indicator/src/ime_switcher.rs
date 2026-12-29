@@ -10,6 +10,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL, VK_SHIFT, VK_SPACE,
 };
 
+use crate::idle_wake::ActivityMonitor;
 use crate::ime_detector::LangCode;
 use crate::win_ctx::{
     send_message_timeout, ForegroundSnapshot, IMC_GETCONVERSIONMODE, IMC_SETCONVERSIONMODE,
@@ -21,9 +22,10 @@ const CHINESE_PRIMARY_LANG: u16 = 0x004;
 
 /// 每次前台程序、输入布局或规则配置变化时决策一次；同一程序内手动切换不会被轮询反复覆盖。
 pub struct AutoSwitcher {
-    last_key: Option<(String, usize, u32, u16, u64)>,
+    last_key: Option<(String, usize, u32, usize, u16, u64)>,
     covered_focus: Option<usize>,
     retry_focus: Option<usize>,
+    retry_generation: Option<u64>,
     attempts: u8,
 }
 
@@ -31,7 +33,7 @@ const MAX_ATTEMPTS: u8 = 3;
 
 impl AutoSwitcher {
     pub const fn new() -> Self {
-        Self { last_key: None, covered_focus: None, retry_focus: None, attempts: 0 }
+        Self { last_key: None, covered_focus: None, retry_focus: None, retry_generation: None, attempts: 0 }
     }
 
     pub fn update<'a>(
@@ -42,6 +44,7 @@ impl AutoSwitcher {
         default_is_zh: bool,
         rule_generation: u64,
         editable_focus: Option<HWND>,
+        activity_generation: u64,
     ) -> Option<(bool, &'a ForegroundSnapshot)> {
         if !enabled {
             *self = Self::new();
@@ -50,17 +53,28 @@ impl AutoSwitcher {
         // 短暂丢失窗口/进程名不是一次新的前台进入，也不能据此应用默认规则。
         let ctx = snap?;
         let exe = ctx.exe.as_ref()?.to_lowercase();
-        let key = (exe, ctx.fore.0 as usize, ctx.tid, ctx.langid, rule_generation);
+        let key = (
+            exe,
+            ctx.fore.0 as usize,
+            ctx.tid,
+            ctx.ime_focus_hwnd.0 as usize,
+            ctx.langid,
+            rule_generation,
+        );
         let editable = editable_focus.map(|hwnd| hwnd.0 as usize);
         let changed = self.last_key.as_ref() != Some(&key);
         let entered = editable.is_some() && editable != self.covered_focus;
         let focus = ctx.focus_hwnd.0 as usize;
-        let retry = self.retry_focus == Some(focus) && self.attempts < MAX_ATTEMPTS;
+        let retry = self.retry_focus == Some(focus)
+            && self.retry_generation == Some(activity_generation)
+            && self.attempts < MAX_ATTEMPTS;
         if changed || entered {
             self.attempts = 0;
             self.retry_focus = None;
+            self.retry_generation = None;
         } else if self.retry_focus.is_some() && !retry {
             self.retry_focus = None;
+            self.retry_generation = None;
         }
         self.last_key = Some(key);
         // 前台决策覆盖当前 HWND，即使首拍漏探，恢复时也不能再覆盖手动切换。
@@ -72,6 +86,7 @@ impl AutoSwitcher {
         }
         self.attempts += 1;
         self.retry_focus = None;
+        self.retry_generation = None;
         debug!("[ime_switcher] 决策 前台=0x{:x} 可编辑焦点={editable:?} 前台或规则变化={changed} 进入编辑焦点={entered}", ctx.fore.0 as usize);
 
         // 在中文布局上，true 表示中文原生态，false 表示英文。
@@ -79,14 +94,23 @@ impl AutoSwitcher {
         Some((target_native, ctx))
     }
 
-    pub fn failed(&mut self, ctx: &ForegroundSnapshot) {
+    pub fn failed(&mut self, ctx: &ForegroundSnapshot, baseline_generation: u64) {
         if self.attempts < MAX_ATTEMPTS {
             self.retry_focus = Some(ctx.focus_hwnd.0 as usize);
+            self.retry_generation = Some(baseline_generation);
             debug!("[ime_switcher] 失败，允许短暂重试 {}/{}", self.attempts, MAX_ATTEMPTS);
         } else {
             debug!("[ime_switcher] 已达重试上限 {MAX_ATTEMPTS}");
         }
     }
+}
+
+pub(super) fn retry_after_fresh_readback(
+    mismatch: bool,
+    set_generation: u64,
+    current_generation: u64,
+) -> bool {
+    mismatch && set_generation == current_generation
 }
 
 fn target_is_native(default_is_zh: bool, matched: bool) -> bool {
@@ -107,8 +131,9 @@ fn ime_ctl(ime_wnd: HWND, imc: usize, value: usize) -> Option<usize> {
 
 /// 下发中文原生态或英文目标。新版微软拼音要求 `open=1` 与 `conv=NATIVE` 一起设置；
 /// 英文态只压 `open=0`，避免依赖微信英文态下不可靠的 conversion mode 镜像。
-pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool, generation: u64, enabled: &std::sync::atomic::AtomicBool) -> bool {
-    let valid = || crate::config::generation() == generation
+pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool, generation: u64, enabled: &std::sync::atomic::AtomicBool, monitor: &ActivityMonitor, expected_generation: u64) -> bool {
+    let valid = || monitor.activity_generation() == expected_generation
+        && crate::config::generation() == generation
         && enabled.load(std::sync::atomic::Ordering::SeqCst)
         && crate::snapshot_current(Some(ctx));
     let ime_wnd = ctx.default_ime_wnd();
@@ -117,18 +142,26 @@ pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool, generation: u64
         return false;
     }
     let delivered = if !valid() {
-        debug!("[ime_switcher] 下发前上下文或配置变化，取消");
+        debug!("[ime_switcher] 下发前上下文、活动或配置变化，取消");
         false
     } else if native {
-        if ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 1).is_none() || !valid() {
+        if !valid() {
+            false
+        } else if ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 1).is_none() || !valid() {
             false
         } else if let Some(conv) = ime_ctl(ime_wnd, IMC_GETCONVERSIONMODE, 0) {
-            valid() && ime_ctl(ime_wnd, IMC_SETCONVERSIONMODE, (conv & !3) | 1).is_some()
+            if valid() {
+                ime_ctl(ime_wnd, IMC_SETCONVERSIONMODE, (conv & !3) | 1).is_some()
+            } else {
+                false
+            }
         } else {
             false
         }
-    } else {
+    } else if valid() {
         ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 0).is_some()
+    } else {
+        false
     };
     debug!("[ime_switcher] IME hwnd=0x{:x} SET open={}{} {}（送达不代表生效）", ime_wnd.0 as usize, u8::from(native), if native { "、conversion=NATIVE" } else { "" }, if delivered { "已送达" } else { "未完成（上下文变化或消息超时/错误）" });
     delivered
@@ -272,16 +305,16 @@ mod tests {
         let first = HWND(1usize as *mut _);
         let second = HWND(2usize as *mut _);
         app.fore = HWND(10usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, None).is_some());
-        assert!(state.update(Some(&app), true, false, true, 1, Some(first)).is_some());
-        assert!(state.update(Some(&app), true, false, true, 1, Some(first)).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, Some(first), 0).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, Some(first), 0).is_none());
         // 一次探测失败不应把同一输入框误当成新焦点。
-        assert!(state.update(Some(&app), true, false, true, 1, None).is_none());
-        assert!(state.update(Some(&app), true, false, true, 1, Some(first)).is_none());
-        assert!(state.update(Some(&app), true, false, true, 1, Some(second)).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, Some(first), 0).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, Some(second), 0).is_some());
         app.fore = HWND(11usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, Some(second)).is_some());
-        assert!(state.update(Some(&app), true, false, true, 2, Some(second)).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, Some(second), 0).is_some());
+        assert!(state.update(Some(&app), true, false, true, 2, Some(second), 0).is_some());
     }
 
     #[test]
@@ -290,15 +323,15 @@ mod tests {
         let mut app = snapshot("editor.exe", 4);
         app.focus_hwnd = HWND(1usize as *mut _);
         let first = Some(app.focus_hwnd);
-        assert!(state.update(Some(&app), true, false, true, 1, None).is_some());
-        assert!(state.update(None, true, false, true, 1, None).is_none());
-        assert!(state.update(Some(&app), true, false, true, 1, first).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
+        assert!(state.update(None, true, false, true, 1, None, 0).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, first, 0).is_none());
         app.focus_hwnd = HWND(2usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, None).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
         let second = Some(app.focus_hwnd);
-        assert!(state.update(Some(&app), true, false, true, 1, second).is_some());
-        assert!(state.update(Some(&app), true, false, true, 2, None).is_some());
-        assert!(state.update(Some(&app), true, false, true, 2, second).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, second, 0).is_some());
+        assert!(state.update(Some(&app), true, false, true, 2, None, 0).is_some());
+        assert!(state.update(Some(&app), true, false, true, 2, second, 0).is_none());
     }
 
     #[test]
@@ -308,17 +341,31 @@ mod tests {
         app.fore = HWND(10usize as *mut _);
         app.focus_hwnd = HWND(20usize as *mut _);
         for _ in 0..3 {
-            assert!(state.update(Some(&app), true, false, true, 1, None).is_some());
-            state.failed(&app);
+            assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
+            state.failed(&app, 0);
         }
-        assert!(state.update(Some(&app), true, false, true, 1, None).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
         app.fore = HWND(11usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, None).is_some());
-        state.failed(&app);
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
+        state.failed(&app, 0);
         app.focus_hwnd = HWND(21usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, None).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
         app.focus_hwnd = HWND(20usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, None).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
+    }
+
+    #[test]
+    fn activity_change_cancels_pending_retry_but_new_context_can_decide() {
+        let mut state = AutoSwitcher::new();
+        let mut app = snapshot("editor.exe", 4);
+        app.fore = HWND(10usize as *mut _);
+        assert!(state.update(Some(&app), true, false, true, 1, None, 7).is_some());
+        state.failed(&app, 7);
+        assert!(state.update(Some(&app), true, false, true, 1, None, 8).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, None, 8).is_none());
+
+        app.fore = HWND(11usize as *mut _);
+        assert!(state.update(Some(&app), true, false, true, 1, None, 8).is_some());
     }
 
     #[test]
@@ -326,12 +373,47 @@ mod tests {
         let mut state = AutoSwitcher::new();
         let app = snapshot("editor.exe", 4);
         let focus = Some(HWND(2usize as *mut _));
-        assert!(state.update(Some(&app), true, false, true, 1, focus).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, focus, 0).is_some());
         // The observed language can change manually; it is not a decision key.
         assert!(toggle_needed(true, LangCode::EN));
-        assert!(state.update(Some(&app), true, false, true, 1, focus).is_none());
-        assert!(state.update(Some(&app), false, false, true, 1, focus).is_none());
-        assert!(state.update(Some(&app), true, false, true, 1, focus).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, focus, 0).is_none());
+        assert!(state.update(Some(&app), false, false, true, 1, focus, 0).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, focus, 0).is_some());
+    }
+
+    #[test]
+    fn only_fresh_mismatch_without_activity_allows_retry() {
+        assert!(retry_after_fresh_readback(true, 7, 7));
+        assert!(!retry_after_fresh_readback(true, 7, 8));
+        assert!(!retry_after_fresh_readback(false, 7, 7));
+    }
+
+    #[test]
+    fn successful_readback_and_attempt_limit_do_not_retry() {
+        let mut state = AutoSwitcher::new();
+        let app = snapshot("editor.exe", 4);
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
+        state.failed(&app, 0);
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
+        state.failed(&app, 0);
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
+        state.failed(&app, 0);
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
+        state.failed(&app, 0);
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_none());
+    }
+
+    #[test]
+    fn ime_focus_change_clears_retry_context() {
+        let mut state = AutoSwitcher::new();
+        let mut app = snapshot("editor.exe", 4);
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
+        state.failed(&app, 0);
+        app.ime_focus_hwnd = HWND(9usize as *mut _);
+        assert!(state.update(Some(&app), true, false, true, 1, None, 0).is_some());
+        state.failed(&app, 0);
+        assert!(state.update(Some(&app), true, false, true, 2, None, 0).is_some());
+        assert!(state.update(Some(&app), false, false, true, 2, None, 0).is_none());
     }
 
     #[test]
@@ -343,40 +425,40 @@ mod tests {
 
         assert_eq!(
             state
-                .update(Some(&default_app), true, false, true, 1, None)
+                .update(Some(&default_app), true, false, true, 1, None, 0)
                 .map(|v| v.0),
             Some(true)
         );
         assert!(state
-            .update(Some(&default_app), true, false, true, 1, None)
+            .update(Some(&default_app), true, false, true, 1, None, 0)
             .is_none());
         assert_eq!(
             state
-                .update(Some(&matched_app), true, true, true, 1, None)
+                .update(Some(&matched_app), true, true, true, 1, None, 0)
                 .map(|v| v.0),
             Some(false)
         );
         assert!(state
-            .update(Some(&matched_app), true, true, true, 1, None)
+            .update(Some(&matched_app), true, true, true, 1, None, 0)
             .is_none());
         assert_eq!(
             state
-                .update(Some(&matched_app), true, true, false, 2, None)
+                .update(Some(&matched_app), true, true, false, 2, None, 0)
                 .map(|v| v.0),
             Some(true)
         );
         assert_eq!(
             state
-                .update(Some(&other_layout), true, true, false, 2, None)
+                .update(Some(&other_layout), true, true, false, 2, None, 0)
                 .map(|v| v.0),
             Some(true)
         );
         assert!(state
-            .update(Some(&matched_app), false, true, false, 2, None)
+            .update(Some(&matched_app), false, true, false, 2, None, 0)
             .is_none());
         assert_eq!(
             state
-                .update(Some(&matched_app), true, true, false, 2, None)
+                .update(Some(&matched_app), true, true, false, 2, None, 0)
                 .map(|v| v.0),
             Some(true)
         );

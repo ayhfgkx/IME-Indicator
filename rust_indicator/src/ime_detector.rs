@@ -77,6 +77,7 @@ pub struct ImeDetector {
     last_raw: Option<(usize, Option<usize>, Option<usize>)>,
     log_next_readback: Option<bool>,
     pending_readback: bool,
+    set_readback_mismatch: Option<bool>,
 }
 
 impl ImeDetector {
@@ -97,10 +98,12 @@ impl ImeDetector {
             last_raw: None,
             log_next_readback: None,
             pending_readback: false,
+            set_readback_mismatch: None,
         }
     }
 
     pub fn log_next_readback(&mut self, target: bool) {
+        self.set_readback_mismatch = None;
         self.log_next_readback = Some(target);
         self.pending_readback = true;
         self.known = false;
@@ -109,6 +112,12 @@ impl ImeDetector {
     pub fn is_known(&self) -> bool { self.known }
     pub fn is_fresh(&self) -> bool { self.fresh }
     pub fn is_pending_readback(&self) -> bool { self.pending_readback }
+    pub fn take_set_readback_mismatch(&mut self) -> Option<bool> { self.set_readback_mismatch.take() }
+    pub fn clear_set_readback(&mut self) {
+        self.log_next_readback = None;
+        self.pending_readback = false;
+        self.set_readback_mismatch = None;
+    }
     pub fn cached_lang(&self) -> Option<LangCode> { self.last_good }
 
     /// 探测当前前台窗口的实际输入语言（所有 IME 的英文态统一归为 LangCode::EN）
@@ -116,6 +125,7 @@ impl ImeDetector {
         self.known = false;
         self.fresh = false;
         let Some(ctx) = snap else {
+            self.clear_set_readback();
             return LangCode::EN;
         };
 
@@ -155,8 +165,9 @@ impl ImeDetector {
         }
         let probed = state_from_raw(open, conv, ctx.primary_lang)
             .and_then(|state| self.resolve_state(state, base_code));
-        if let Some(target) = self.log_next_readback.take() {
-            log::debug!("[ime_detector] SET 后常规回读 目标={} 本拍={probed:?} 一致={}（读数不能证明实际生效；不一致也可能是手动切换，不自动重试）", if target { "zh" } else { "en" }, probed.is_some_and(|v| if target { v == LangCode::ZH } else { v == LangCode::EN }));
+        if let Some((target, mismatch)) = consume_readback(&mut self.log_next_readback, probed) {
+            log::debug!("[ime_detector] SET 后常规回读 目标={} 本拍={probed:?} 一致={}", if target { "zh" } else { "en" }, !mismatch);
+            self.set_readback_mismatch = Some(mismatch);
         }
         self.finish_probe(probed)
     }
@@ -174,6 +185,7 @@ impl ImeDetector {
             self.last_raw = None;
             self.log_next_readback = None;
             self.pending_readback = false;
+            self.set_readback_mismatch = None;
             self.conv_takeover = false;
             self.last_native = None;
         }
@@ -231,6 +243,14 @@ impl ImeDetector {
         self.last_native = Some(native);
         Some(native_code(self.conv_takeover && native, base_code))
     }
+}
+
+/// 只有新鲜结果才能消费 SET 目标；未知回读保留它供下一拍使用。
+fn consume_readback(target: &mut Option<bool>, probed: Option<LangCode>) -> Option<(bool, bool)> {
+    let actual = probed?;
+    let target = target.take()?;
+    let matches = if target { actual == LangCode::ZH } else { actual == LangCode::EN };
+    Some((target, !matches))
 }
 
 /// 无跨拍状态判定：open==1 按 conv 的 NATIVE 位，open==0 判英文（CUAS 假镜像默认）
@@ -376,6 +396,16 @@ mod tests {
     }
 
     #[test]
+    fn unknown_readback_preserves_target_for_fresh_mismatch() {
+        let mut target = Some(false);
+        assert_eq!(consume_readback(&mut target, None), None);
+        assert_eq!(target, Some(false));
+        assert_eq!(consume_readback(&mut target, Some(LangCode::ZH)), Some((false, true)));
+        assert_eq!(target, None);
+        assert_eq!(consume_readback(&mut target, Some(LangCode::ZH)), None);
+    }
+
+    #[test]
     fn successful_readback_clears_pending_and_replaces_cache() {
         let mut d = ImeDetector::new();
         d.finish_probe(Some(LangCode::ZH));
@@ -384,6 +414,16 @@ mod tests {
         assert!(!d.is_pending_readback());
         assert!(d.is_known() && d.is_fresh());
         assert_eq!(d.cached_lang(), Some(LangCode::EN));
+    }
+
+    #[test]
+    fn config_change_can_clear_pending_set_readback() {
+        let mut d = ImeDetector::new();
+        d.log_next_readback(true);
+        d.clear_set_readback();
+        assert!(!d.is_pending_readback());
+        assert_eq!(d.log_next_readback, None);
+        assert_eq!(d.take_set_readback_mismatch(), None);
     }
 
     #[test]

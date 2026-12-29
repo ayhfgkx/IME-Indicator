@@ -270,6 +270,7 @@ struct DetectorWorker {
     popup_deadline: Option<Instant>,
     popup_editable_focus: Option<isize>,
     ime_detector: ImeDetector,
+    set_activity_generation: Option<u64>,
     switcher: AutoSwitcher,
     color: u32,
     current_lang: LangCode,
@@ -305,6 +306,7 @@ impl DetectorWorker {
             popup_deadline: None,
             popup_editable_focus: None,
             ime_detector: ImeDetector::new(),
+            set_activity_generation: None,
             switcher: AutoSwitcher::new(),
             color: 0,
             current_lang: LangCode::EN,
@@ -327,6 +329,8 @@ impl DetectorWorker {
         if !self.watcher.refresh() {
             return;
         }
+        self.ime_detector.clear_set_readback();
+        self.set_activity_generation = None;
         let cfg = &self.watcher.cfg;
         self.caret_overlay
             .update_style(cfg.caret.size, cfg.caret.offset_x, cfg.caret.offset_y);
@@ -371,6 +375,25 @@ impl DetectorWorker {
         }
 
         let lang = self.ime_detector.detect(snap.as_ref());
+        if let Some(mismatch) = self.ime_detector.take_set_readback_mismatch() {
+            let set_generation = self.set_activity_generation.take();
+            if mismatch {
+                if let (Some(ctx), Some(set_generation)) = (snap.as_ref(), set_generation) {
+                    if ime_switcher::retry_after_fresh_readback(
+                        mismatch,
+                        set_generation,
+                        self.monitor.activity_generation(),
+                    ) {
+                        debug!("[ime_switcher] SET 后新鲜回读不符且无后续用户活动，安排有限重试");
+                        self.switcher.failed(ctx, set_generation);
+                    } else {
+                        debug!("[ime_switcher] SET 后检测到新鲜回读不符，但后续用户活动已变化；尊重用户状态，不重试");
+                    }
+                }
+            }
+        } else if !self.ime_detector.is_pending_readback() {
+            self.set_activity_generation = None;
+        }
         self.current_lang = lang;
         let display_lang = if !self.ime_detector.is_known() {
             self.ime_detector.cached_lang().unwrap_or(lang)
@@ -392,22 +415,25 @@ impl DetectorWorker {
 
         // 确定性 IME 消息先于 UIA 下发；上方常规状态读取作为本轮 SET 前状态。
         let mut decided_before_probe = false;
+        let decision_generation = self.monitor.activity_generation();
         if key_toggle.is_none()
             && let Some((target, ctx)) = self.switcher.update(
                 snap.as_ref(), auto,
                 snap.as_ref().and_then(|s| s.exe.as_deref()).is_some_and(|e| cfg.autoswitch.allows(e)),
                 cfg.autoswitch.default_is_zh(), autoswitch_signature(cfg), None,
+                decision_generation,
             )
         {
             decided_before_probe = true;
             if snapshot_current(Some(ctx)) && ime_switcher::supports_chinese_layout(ctx.primary_lang) {
-                if ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch) {
+                if ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch, &self.monitor, decision_generation) {
                     self.ime_detector.log_next_readback(target);
+                    self.set_activity_generation = Some(decision_generation);
                 } else {
-                    self.switcher.failed(ctx);
+                    self.switcher.failed(ctx, decision_generation);
                 }
             } else {
-                self.switcher.failed(ctx);
+                self.switcher.failed(ctx, decision_generation);
             }
         }
 
@@ -467,6 +493,7 @@ impl DetectorWorker {
             .as_ref()
             .and_then(|s| s.exe.as_deref())
             .is_some_and(|e| cfg.autoswitch.allows(e));
+        let post_decision_generation = self.monitor.activity_generation();
         let post_decision = if decided_before_probe {
             None
         } else {
@@ -477,13 +504,14 @@ impl DetectorWorker {
                 cfg.autoswitch.default_is_zh(),
                 autoswitch_signature(cfg),
                 probe.as_ref().and_then(|p| p.editable_focus()),
+                post_decision_generation,
             )
         };
         if let Some((target, ctx)) = post_decision {
             let still_current = snapshot_current(Some(ctx));
             if !still_current {
                 debug!("[ime_switcher] 前台或焦点已变化，取消过期决策");
-                self.switcher.failed(ctx);
+                self.switcher.failed(ctx, post_decision_generation);
             } else if !ime_switcher::supports_chinese_layout(ctx.primary_lang) {
                 // 自动切换只处理中文布局下的中文/英文；英文布局保持英文，其他布局不改写。
             } else if let Some(toggle) = key_toggle {
@@ -494,10 +522,11 @@ impl DetectorWorker {
             } else {
                 let current = self.ime_detector.is_fresh().then_some(lang);
                 debug!("[ime_switcher] 前台=0x{:x} 焦点=0x{:x} 程序={:?} LANGID=0x{:04x} 本拍检测={current:?} 目标={}（后续常规探测为只读回读）", ctx.fore.0 as usize, ctx.focus_hwnd.0 as usize, ctx.exe, ctx.langid, if target { "zh" } else { "en" });
-                if ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch) {
+                if ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch, &self.monitor, post_decision_generation) {
                     self.ime_detector.log_next_readback(target);
+                    self.set_activity_generation = Some(post_decision_generation);
                 } else {
-                    self.switcher.failed(ctx);
+                    self.switcher.failed(ctx, post_decision_generation);
                 }
             }
         }

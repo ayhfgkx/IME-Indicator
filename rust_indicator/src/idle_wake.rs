@@ -85,6 +85,7 @@ struct LeftReleaseGate {
 struct WakeState {
     last_activity_ms: AtomicU64,
     detector_sleeping: AtomicBool,
+    activity_generation: AtomicU64,
     detector_event: SyncEvent,
     shutdown_requested: AtomicBool,
     left_release: Mutex<LeftReleaseGate>,
@@ -97,6 +98,7 @@ impl WakeState {
         Self {
             last_activity_ms: AtomicU64::new(unsafe { GetTickCount64() }),
             detector_sleeping: AtomicBool::new(false),
+            activity_generation: AtomicU64::new(0),
             detector_event: SyncEvent::new_auto_reset(),
             shutdown_requested: AtomicBool::new(false),
             left_release: Mutex::new(LeftReleaseGate::default()),
@@ -166,6 +168,7 @@ impl WakeState {
     fn notify_activity(&self) {
         let now = unsafe { GetTickCount64() };
         self.last_activity_ms.store(now, Ordering::Release);
+        self.activity_generation.fetch_add(1, Ordering::AcqRel);
         if self.detector_sleeping.swap(false, Ordering::AcqRel) && !self.detector_event.0.is_invalid()
         {
             unsafe {
@@ -267,6 +270,11 @@ impl ActivityMonitor {
     /// 判断自上次系统活动以来是否已静默超过 `threshold_ms` 毫秒
     pub fn is_idle(&self, threshold_ms: u64) -> bool {
         self.wake.is_idle(threshold_ms)
+    }
+
+    /// Read-only snapshot used to suppress retries after any user or focus activity.
+    pub fn activity_generation(&self) -> u64 {
+        self.wake.activity_generation.load(Ordering::Acquire)
     }
 
     /// 检测线程进入休眠等待
