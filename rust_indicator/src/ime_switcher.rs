@@ -65,7 +65,7 @@ fn dispatch_if_valid(valid: impl FnOnce() -> bool, send: impl FnOnce() -> Switch
     if valid() { send() } else { SwitchOutcome::CancelledBeforeSend }
 }
 
-/// `ime` 是用户当前指定的 Nova direct-message 路径；其他 IME 暂不下发。
+/// `ime` 按用户配置假设当前输入法为 Nova；这里不查询活动 TSF profile。
 pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool, generation: u64, enabled: &std::sync::atomic::AtomicBool, monitor: &ActivityMonitor, expected_generation: u64) -> SwitchOutcome {
     let hkl = unsafe { GetKeyboardLayout(ctx.tid) }.0 as usize;
     if hkl == 0 { return SwitchOutcome::CancelledBeforeSend; }
