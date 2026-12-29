@@ -99,6 +99,10 @@ pub fn render(
                     ui.text(strings.field_popup_duration).text_sm().muted().w(62);
                     if ui.number_input(&mut draft.text_popup.duration_ms, 100u64..=10_000).step(100).small().w(74).changed() { change.continuous = true; }
                 });
+                ui.row().w_fill().gap(6).children(|ui| {
+                    ui.text(strings.field_popup_font_size).text_sm().muted().w(62);
+                    if ui.number_input(&mut draft.text_popup.font_size, 8u32..=48).small().w(74).changed() { change.continuous = true; }
+                });
                 for (label, value) in [
                     (strings.field_popup_padding_x, &mut draft.text_popup.padding_x),
                     (strings.field_popup_padding_y, &mut draft.text_popup.padding_y),

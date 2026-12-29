@@ -100,7 +100,7 @@ pub struct IndicatorOverlay {
     last_bitmap: Option<BitmapKey>,
     last_pos: Option<(i32, i32)>,
     last_render: Option<Instant>,
-    last_text_state: Option<(String, i32, i32, i32, u32, u32, u32, u32)>,
+    last_text_state: Option<(String, i32, i32, i32, u32, u32, u32, u32, u32)>,
 }
 
 impl IndicatorOverlay {
@@ -296,7 +296,7 @@ impl IndicatorOverlay {
     }
 
     /// 更新为独立深色胶囊文本，使用与圆点相同的分层窗口和 DIB 提交路径。
-    pub fn update_text(&mut self, text: &str, x: i32, y: i32, caret_h: i32, bg_argb: u32, padding_x: u32, padding_y: u32, opacity_percent: u32) {
+    pub fn update_text(&mut self, text: &str, x: i32, y: i32, caret_h: i32, bg_argb: u32, font_size: u32, padding_x: u32, padding_y: u32, opacity_percent: u32) {
         if self.hwnd.0.is_null() || text.is_empty() {
             return;
         }
@@ -304,7 +304,7 @@ impl IndicatorOverlay {
         let mut wide = to_wide(text);
         let text_len = text.encode_utf16().count() as i32;
         let font_name = to_wide(popup_visual::FONT_FAMILY);
-        let font = unsafe { CreateFontW(-(popup_visual::FONT_SIZE * dpi).round() as i32, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, 1, 0, 0, 4, 0, PCWSTR(font_name.as_ptr())) };
+        let font = unsafe { CreateFontW(-(font_size as f32 * dpi).round() as i32, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, 1, 0, 0, 4, 0, PCWSTR(font_name.as_ptr())) };
         let measure_dc = unsafe { GetDC(None) };
         if measure_dc.is_invalid() {
             if !font.is_invalid() { unsafe { let _ = DeleteObject(font); } }
@@ -323,7 +323,7 @@ impl IndicatorOverlay {
         if !measured { return; }
         let text_width = text_size.cx.max(1);
         let text_height = text_size.cy.max(1);
-        let font_height_logical = (text_height as f32 / dpi).max(popup_visual::FONT_LINE_HEIGHT);
+        let font_height_logical = popup_visual::line_height(font_size);
         let spec = popup_visual::visual_spec(text_width as f32 / dpi, font_height_logical, padding_x, padding_y, opacity_percent);
         let width = (spec.width * dpi).ceil().max(1.0) as i32;
         let height = (spec.height * dpi).ceil().max(1.0) as i32;
@@ -334,7 +334,7 @@ impl IndicatorOverlay {
         let bounds = if unsafe { GetMonitorInfoW(hmonitor, &mut monitor) }.as_bool() { monitor.rcMonitor } else { RECT { left: 0, top: 0, right: 32767, bottom: 32767 } };
         let left = x.saturating_add(offset_x).clamp(bounds.left, (bounds.right - width).max(bounds.left));
         let top = y.saturating_add(caret_h).saturating_add(offset_y).clamp(bounds.top, (bounds.bottom - height).max(bounds.top));
-        let state = (text.to_owned(), x, y, caret_h, bg_argb, padding_x, padding_y, opacity_percent);
+        let state = (text.to_owned(), x, y, caret_h, bg_argb, font_size, padding_x, padding_y, opacity_percent);
         if self.last_text_state.as_ref() == Some(&state)
             && self.last_render.is_some_and(|t| t.elapsed() < IDLE_REFRESH_INTERVAL) { return; }
 
@@ -363,7 +363,7 @@ impl IndicatorOverlay {
                 bottom: (height + text_height) / 2,
             };
             let font_name = to_wide(popup_visual::FONT_FAMILY);
-            let font = CreateFontW(-(popup_visual::FONT_SIZE * dpi).round() as i32, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, 1, 0, 0, 4, 0, PCWSTR(font_name.as_ptr()));
+            let font = CreateFontW(-(font_size as f32 * dpi).round() as i32, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, 1, 0, 0, 4, 0, PCWSTR(font_name.as_ptr()));
             let old_font = SelectObject(mem_dc, font);
             let fg = if text == "A" { popup_visual::CAPS_TEXT } else { popup_visual::TEXT };
             let _ = SetBkMode(mem_dc, TRANSPARENT);
@@ -426,10 +426,10 @@ impl IndicatorOverlay {
         {
             self.update(x, y, color, caret_h);
         } else if self.shown
-            && let Some((text, x, y, caret_h, bg_argb, padding_x, padding_y, opacity_percent)) = self.last_text_state.clone()
+            && let Some((text, x, y, caret_h, bg_argb, font_size, padding_x, padding_y, opacity_percent)) = self.last_text_state.clone()
             && self.last_render.is_some_and(|t| t.elapsed() >= IDLE_REFRESH_INTERVAL)
         {
-            self.update_text(&text, x, y, caret_h, bg_argb, padding_x, padding_y, opacity_percent);
+            self.update_text(&text, x, y, caret_h, bg_argb, font_size, padding_x, padding_y, opacity_percent);
         }
         self.pump_messages();
     }

@@ -44,16 +44,16 @@ offset_x = 12
 offset_y = -14
 # 显示时长（毫秒）
 duration_ms = 900
+font_size = 14             # 文字字号（逻辑 px，8–48）
 padding_x = 10            # 文字左右内边距（逻辑 px）
 padding_y = 6             # 文字上下内边距（逻辑 px）
 opacity_percent = 87      # 浮窗整体不透明度（0–100）
 
 [autoswitch]
-enable = true          # 自动切换初始开关（运行时可用托盘菜单切换）
-enter = "native"       # 进入输入框时切 "native" 原生语言（中/日/韩） / "en" 英文（离开时恒切英文）
-method = "ime"         # 切换方式: "ime" 发送 IME 控制消息 / "shift" 模拟 Shift / "ctrl_space" 模拟 Ctrl+空格（后两者用于只响应按键的输入法）
-match = ["*"]          # 匹配列表：只填 exe 文件名（勿写完整路径），支持通配符（* 任意段，? 单字符）
-exclude = []           # 排除列表，同样只填 exe 文件名；命中则该程序不做自动切换
+enable = true          # 自动切换开关（运行时可用托盘菜单切换）
+default_state = "zh"  # 默认输入状态：zh / en
+method = "ime"         # 切换方式: ime / shift / ctrl_space
+match = []              # 例外程序名单：命中后切为与默认状态相反的状态；只填 exe 文件名，支持 * / ?
 
 [ime_comp]
 # 注入通道：向名单内程序注入 imecomp_payload.dll，在目标进程内读 IME

@@ -195,6 +195,18 @@ pub struct FilterEdit {
     pub pick: Option<FilterColumn>,
 }
 
+/// 自动切换例外名单：仅渲染匹配列表。
+pub fn render_process_match(
+    ui: &mut Ui<'_>,
+    match_list: &mut Vec<String>,
+    input: &mut String,
+    title: &str,
+    strings: &GuiStrings,
+) -> FilterEdit {
+    let edit = render_rule_column(ui, title, match_list, input, strings);
+    FilterEdit { changed: edit.changed, pick: edit.empty_pressed.then_some(FilterColumn::Match) }
+}
+
 /// 可复用的双栏 `ProcessFilter` 规则编辑器（左栏匹配、右栏排除）
 pub fn render_process_filter(
     ui: &mut Ui<'_>,

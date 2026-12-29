@@ -58,6 +58,7 @@ struct CaretPreview<'a> {
     popup_offset: (i32, i32),
     popup_label: &'a str,
     popup_enabled: bool,
+    popup_font_size: u32,
     popup_padding: (u32, u32),
     popup_opacity: u32,
 }
@@ -146,6 +147,7 @@ pub fn render(
                             popup_offset,
                             popup_label,
                             popup_enabled: draft.text_popup.enable,
+                            popup_font_size: draft.text_popup.font_size,
                             popup_padding: (draft.text_popup.padding_x, draft.text_popup.padding_y),
                             popup_opacity: draft.text_popup.opacity_percent,
                         };
@@ -252,9 +254,10 @@ fn paint_caret_preview(
     let cx = ax + view.offset.0 * PREVIEW_SCALE;
     let cy = ay + view.offset.1 * PREVIEW_SCALE;
     paint_indicator_dot(p, (cx, cy), view.size, view.active_color, fade);
-    let popup_font = Font::ui(popup_visual::FONT_SIZE);
+    let popup_font = Font::ui(view.popup_font_size as f32);
     let popup_text_width = p.measure(popup_font, view.popup_label);
-    let spec = popup_visual::visual_spec(popup_text_width, popup_visual::FONT_LINE_HEIGHT, view.popup_padding.0, view.popup_padding.1, view.popup_opacity);
+    let popup_line_height = popup_visual::line_height(view.popup_font_size);
+    let spec = popup_visual::visual_spec(popup_text_width, popup_line_height, view.popup_padding.0, view.popup_padding.1, view.popup_opacity);
     let popup = Rect::new(ax + view.popup_offset.0 as f32, ay + view.popup_offset.1 as f32, spec.width, spec.height);
     if view.popup_enabled {
         let popup_bg = argb_to_cpui(popup_visual::background(view.active_argb.unwrap_or(0)));
@@ -262,7 +265,7 @@ fn paint_caret_preview(
         let popup_color = if view.popup_label == "A" { Color::hex(popup_visual::CAPS_TEXT) } else { Color::hex(popup_visual::TEXT) };
         p.text(
             popup_font,
-            (popup.x + (popup.w - popup_text_width) * 0.5, popup.y + (popup.h - popup_visual::FONT_LINE_HEIGHT) * 0.5),
+            (popup.x + (popup.w - popup_text_width) * 0.5, popup.y + (popup.h - popup_line_height) * 0.5),
             view.popup_label,
             popup_color.alpha(spec.opacity),
         );

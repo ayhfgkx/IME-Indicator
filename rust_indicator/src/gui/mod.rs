@@ -40,7 +40,6 @@ pub enum Destination {
     ImeCompMatch,
     ImeCompExclude,
     AutoswitchMatch,
-    AutoswitchExclude,
 }
 
 struct SettingsApp {
@@ -164,9 +163,6 @@ impl SettingsApp {
                 Destination::AutoswitchMatch => {
                     self.autoswitch_inputs.match_input = exe;
                 }
-                Destination::AutoswitchExclude => {
-                    self.autoswitch_inputs.exclude_input = exe;
-                }
             },
             picker::Outcome::NoTarget => {
                 ui.toast(strings.picker_no_target).warning();
@@ -236,12 +232,6 @@ impl SettingsApp {
         } else if page_out.change.continuous {
             let waker = ui.waker();
             self.sync.on_continuous_change(&self.draft, &waker);
-        }
-
-        // 换切换方式时顺带把设置窗的输入法压回原生，复用宿主同一条 IME 消息路径；
-        // 当帧的前台窗口就是刚被点击的设置窗，快照目标不会跑偏。
-        if page_out.reset_ime_native {
-            crate::ime_switcher::reset_native_foreground();
         }
 
         let new_lang = resolve_lang(&self.draft.tray.language);

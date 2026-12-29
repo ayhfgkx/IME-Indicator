@@ -44,16 +44,16 @@ offset_x = 12
 offset_y = -14
 # Display duration in milliseconds
 duration_ms = 900
+font_size = 14             # Text size in logical pixels (8–48)
 padding_x = 10            # Horizontal text padding in logical pixels
 padding_y = 6             # Vertical text padding in logical pixels
 opacity_percent = 87      # Overall popup opacity (0–100)
 
 [autoswitch]
-enable = true          # Initial auto-switch state (toggleable via tray menu)
-enter = "native"       # On entering edit: "native" (zh/ja/ko) or "en" (always "en" on leave)
-method = "ime"         # Switch method: "ime" sends IME control messages / "shift" simulates Shift / "ctrl_space" simulates Ctrl+Space (last two for IMEs that only respond to keys)
-match = ["*"]          # Include list: exe filename only (not full path); wildcards (* any, ? single)
-exclude = []           # Exclude list: exe filename only; matched apps skip auto-switch
+enable = true          # Auto-switch state (toggleable via tray menu)
+default_state = "zh"  # Default input state: zh / en
+method = "ime"         # Switch method: ime / shift / ctrl_space
+match = []              # Exception apps switch to the opposite state; exe filenames, * / ? wildcards
 
 [ime_comp]
 # Injection channel: injects imecomp_payload.dll to read IME composition (preferred)

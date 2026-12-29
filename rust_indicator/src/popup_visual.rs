@@ -3,6 +3,10 @@
 pub const RADIUS: f32 = 8.0;
 pub const FONT_SIZE: f32 = 14.0;
 pub const FONT_LINE_HEIGHT: f32 = 17.0;
+
+pub fn line_height(font_size: u32) -> f32 {
+    FONT_LINE_HEIGHT * font_size as f32 / FONT_SIZE
+}
 pub const FALLBACK_BG_ARGB: u32 = 0xFF454B55;
 pub const FONT_FAMILY: &str = "Segoe UI";
 pub const TEXT: u32 = 0xFAF8F7;
@@ -38,9 +42,16 @@ mod tests {
 
     #[test]
     fn popup_spec_includes_padding_and_opacity() {
-        let spec = visual_spec(12.0, FONT_SIZE, 10, 6, 87);
-        assert_eq!((spec.width, spec.height, spec.opacity), (32.0, 26.0, 0.87));
-        assert_eq!(visual_spec(12.0, FONT_SIZE, 0, 0, 150).opacity, 1.0);
+        let line_height = line_height(FONT_SIZE as u32);
+        let spec = visual_spec(12.0, line_height, 10, 6, 87);
+        assert_eq!((spec.width, spec.height, spec.opacity), (32.0, 29.0, 0.87));
+        assert_eq!(visual_spec(12.0, line_height, 0, 0, 150).opacity, 1.0);
+    }
+
+    #[test]
+    fn line_height_scales_with_configured_font_size() {
+        assert_eq!(line_height(14), 17.0);
+        assert_eq!(line_height(28), 34.0);
     }
 
     #[test]

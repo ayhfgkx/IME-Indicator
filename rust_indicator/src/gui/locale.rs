@@ -44,6 +44,7 @@ pub struct GuiStrings {
     pub field_offset_y: &'static str,
     pub card_text_popup: &'static str,
     pub field_popup_duration: &'static str,
+    pub field_popup_font_size: &'static str,
     pub field_popup_x: &'static str,
     pub field_popup_y: &'static str,
     pub field_popup_padding_x: &'static str,
@@ -66,9 +67,10 @@ pub struct GuiStrings {
     pub rule_placeholder: &'static str,
 
     // 自动切换页
-    pub enter_off: &'static str,
-    pub enter_native: &'static str,
-    pub enter_en: &'static str,
+    pub autoswitch_enabled: &'static str,
+    pub default_state: &'static str,
+    pub exception_zh: &'static str,
+    pub exception_en: &'static str,
     pub switch_method: &'static str,
     pub method_ime: &'static str,
     pub method_shift: &'static str,
@@ -139,7 +141,7 @@ static ZH: GuiStrings = GuiStrings {
     nav_detection: "光标探测",
     nav_system: "系统",
     nav_about: "关于",
-    about_desc: "在文本光标旁实时指示当前输入语言与大写锁定状态，并支持进出输入框时自动切换输入法。",
+    about_desc: "在文本光标旁实时指示当前输入语言与大写锁定状态；可在前台程序切换时按默认状态和名单自动切换中英文输入状态。",
     card_guide: "使用说明",
     guide_items: [
         (
@@ -148,7 +150,7 @@ static ZH: GuiStrings = GuiStrings {
         ),
         (
             "自动切换",
-            "按 exe 文件名（非完整路径，支持 * 通配符）进入输入框时自动切为原生语言或英文，离开或手动切换后保持。",
+            "选择默认中文或英文；命中名单的前台程序使用相反状态。仅自动改写中文输入布局，关闭时不自动切换。",
         ),
         (
             "探测规则",
@@ -185,6 +187,7 @@ static ZH: GuiStrings = GuiStrings {
     field_offset_y: "Y 偏移",
     card_text_popup: "文字浮窗",
     field_popup_duration: "时长 ms",
+    field_popup_font_size: "文字大小",
     field_popup_x: "X 偏移",
     field_popup_y: "Y 偏移",
     field_popup_padding_x: "文字边距 X",
@@ -201,9 +204,10 @@ static ZH: GuiStrings = GuiStrings {
     filter_match: "匹配",
     filter_exclude: "排除",
     rule_placeholder: "app.exe 或 *",
-    enter_off: "关闭",
-    enter_native: "原生语言",
-    enter_en: "英文",
+    autoswitch_enabled: "启用自动切换",
+    default_state: "默认输入状态",
+    exception_zh: "中文程序名单",
+    exception_en: "英文程序名单",
     switch_method: "切换方式",
     method_ime: "IME 消息",
     method_shift: "Shift",
@@ -248,7 +252,7 @@ static EN: GuiStrings = GuiStrings {
     nav_detection: "Detection",
     nav_system: "System",
     nav_about: "About",
-    about_desc: "Real-time input language and Caps Lock indicator near the text caret, with auto-switching when entering or leaving input boxes.",
+    about_desc: "Shows the current input language and Caps Lock near the caret; switches Chinese/English state on foreground app changes using a default and an exception list.",
     card_guide: "Quick Guide",
     guide_items: [
         (
@@ -257,7 +261,7 @@ static EN: GuiStrings = GuiStrings {
         ),
         (
             "Auto-Switch",
-            "Match by exe filename (not full path; * wildcards OK). Auto-switch to native or English on enter.",
+            "Choose Chinese or English as default; listed foreground apps use the opposite state. Only Chinese input layouts are changed.",
         ),
         (
             "Detection",
@@ -294,6 +298,7 @@ static EN: GuiStrings = GuiStrings {
     field_offset_y: "Offset Y",
     card_text_popup: "Text popup",
     field_popup_duration: "Duration ms",
+    field_popup_font_size: "Text size",
     field_popup_x: "Offset X",
     field_popup_y: "Offset Y",
     field_popup_padding_x: "Text padding X",
@@ -310,9 +315,10 @@ static EN: GuiStrings = GuiStrings {
     filter_match: "Match",
     filter_exclude: "Exclude",
     rule_placeholder: "app.exe or *",
-    enter_off: "Off",
-    enter_native: "Native",
-    enter_en: "English",
+    autoswitch_enabled: "Enable auto switch",
+    default_state: "Default input state",
+    exception_zh: "Chinese app list",
+    exception_en: "English app list",
     switch_method: "Switch method",
     method_ime: "IME message",
     method_shift: "Shift",
@@ -357,7 +363,7 @@ static JA: GuiStrings = GuiStrings {
     nav_detection: "カーソル検出",
     nav_system: "システム",
     nav_about: "情報",
-    about_desc: "テキストキャレット付近に入力言語と Caps Lock 状態をリアルタイム表示し、入力欄への出入り時に自動で入力方式を切り替えます。",
+    about_desc: "テキストキャレット付近に入力言語と Caps Lock 状態を表示し、前面アプリの切替時にデフォルト状態と例外一覧に基づいて中国語/英語を切り替えます。",
     card_guide: "使い方",
     guide_items: [
         (
@@ -366,7 +372,7 @@ static JA: GuiStrings = GuiStrings {
         ),
         (
             "自動切替",
-            "exe ファイル名で指定（フルパス不要、* 可）。入力欄進入時にネイティブ/英語へ自動切替します。",
+            "中国語または英語をデフォルトに設定し、一覧の前面アプリでは逆の状態に切り替えます。中国語入力レイアウトのみを変更します。",
         ),
         (
             "検出ルール",
@@ -403,6 +409,7 @@ static JA: GuiStrings = GuiStrings {
     field_offset_y: "Y オフセット",
     card_text_popup: "テキストポップアップ",
     field_popup_duration: "表示時間 ms",
+    field_popup_font_size: "文字サイズ",
     field_popup_x: "X オフセット",
     field_popup_y: "Y オフセット",
     field_popup_padding_x: "文字余白 X",
@@ -419,9 +426,10 @@ static JA: GuiStrings = GuiStrings {
     filter_match: "一致",
     filter_exclude: "除外",
     rule_placeholder: "app.exe または *",
-    enter_off: "オフ",
-    enter_native: "ネイティブ",
-    enter_en: "英語",
+    autoswitch_enabled: "自動切替を有効化",
+    default_state: "デフォルト入力状態",
+    exception_zh: "中国語アプリ一覧",
+    exception_en: "英語アプリ一覧",
     switch_method: "切替方法",
     method_ime: "IME メッセージ",
     method_shift: "Shift",
@@ -466,7 +474,7 @@ static KO: GuiStrings = GuiStrings {
     nav_detection: "커서 감지",
     nav_system: "시스템",
     nav_about: "정보",
-    about_desc: "텍스트 캐럿 옆에 현재 입력 언어와 Caps Lock 상태를 실시간으로 표시하며 입력창 진입 및 이탈 시 입력기를 자동 전환합니다.",
+    about_desc: "텍스트 캐럿 옆에 입력 언어와 Caps Lock 상태를 표시하고, 전면 앱 전환 시 기본 상태와 예외 목록에 따라 중국어/영어 입력 상태를 전환합니다.",
     card_guide: "사용 안내",
     guide_items: [
         (
@@ -475,7 +483,7 @@ static KO: GuiStrings = GuiStrings {
         ),
         (
             "자동 전환",
-            "exe 파일명으로 지정(전체 경로 불필요, * 가능). 입력창 진입 시 원어/영어로 자동 전환합니다.",
+            "기본 상태를 중국어 또는 영어로 정하고, 목록의 전면 앱에서는 반대 상태로 전환합니다. 중국어 입력 레이아웃만 변경합니다.",
         ),
         (
             "감지 규칙",
@@ -512,6 +520,7 @@ static KO: GuiStrings = GuiStrings {
     field_offset_y: "Y 오프셋",
     card_text_popup: "텍스트 팝업",
     field_popup_duration: "표시 시간 ms",
+    field_popup_font_size: "글자 크기",
     field_popup_x: "X 오프셋",
     field_popup_y: "Y 오프셋",
     field_popup_padding_x: "텍스트 여백 X",
@@ -528,9 +537,10 @@ static KO: GuiStrings = GuiStrings {
     filter_match: "일치",
     filter_exclude: "제외",
     rule_placeholder: "app.exe 또는 *",
-    enter_off: "끄기",
-    enter_native: "모국어",
-    enter_en: "영어",
+    autoswitch_enabled: "자동 전환 사용",
+    default_state: "기본 입력 상태",
+    exception_zh: "중국어 앱 목록",
+    exception_en: "영어 앱 목록",
     switch_method: "전환 방식",
     method_ime: "IME 메시지",
     method_shift: "Shift",

@@ -46,6 +46,7 @@ pub struct TextPopupConfig {
     pub offset_x: i32,
     pub offset_y: i32,
     pub duration_ms: u64,
+    pub font_size: u32,
     pub padding_x: u32,
     pub padding_y: u32,
     pub opacity_percent: u32,
@@ -105,19 +106,20 @@ impl SwitchMethod {
 pub struct AutoswitchConfig {
     /// 启动时开关（运行时由托盘菜单切换）
     pub enable: bool,
-    /// 进入输入框时切换的目标："native" 输入法原生语言 / "en" 英文（离开时恒切英文）
-    pub enter: String,
+    /// 默认输入状态（zh / en）
+    pub default_state: String,
     pub method: SwitchMethod,
-    pub filter: ProcessFilter,
+    /// 例外程序名单（通配符）；命中后使用与默认状态相反的状态
+    pub match_list: Vec<String>,
 }
 
 impl AutoswitchConfig {
-    pub fn enter_native(&self) -> bool {
-        self.enter == "native"
+    pub fn default_is_zh(&self) -> bool {
+        self.default_state == "zh"
     }
 
     pub fn allows(&self, exe: &str) -> bool {
-        self.filter.allows(exe)
+        self.match_list.iter().any(|p| glob_match(p, exe))
     }
 }
 
@@ -201,15 +203,12 @@ impl Default for Config {
                 offset_x: 0.0,
                 offset_y: 0.0,
             },
-            text_popup: TextPopupConfig { enable: true, offset_x: 12, offset_y: -14, duration_ms: 900, padding_x: 10, padding_y: 6, opacity_percent: 87 },
+            text_popup: TextPopupConfig { enable: true, offset_x: 12, offset_y: -14, duration_ms: 900, font_size: 14, padding_x: 10, padding_y: 6, opacity_percent: 87 },
             autoswitch: AutoswitchConfig {
                 enable: true,
-                enter: "native".to_string(),
+                default_state: "zh".to_string(),
                 method: SwitchMethod::ImeMessage,
-                filter: ProcessFilter {
-                    r#match: vec!["*".to_string()],
-                    exclude: Vec::new(),
-                },
+                match_list: Vec::new(),
             },
             ime_comp: ProcessFilter {
                 // 注入只对已知受益的程序开（GPUI/Zed / WezTerm 等自绘应用常规检测全灭）
@@ -519,21 +518,13 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
     apply("text_popup", "offset_x", &mut |v| parse_in_range(v, -4096i32..=4096, &mut config.text_popup.offset_x));
     apply("text_popup", "offset_y", &mut |v| parse_in_range(v, -4096i32..=4096, &mut config.text_popup.offset_y));
     apply("text_popup", "duration_ms", &mut |v| parse_in_range(v, 100u64..=10_000, &mut config.text_popup.duration_ms));
+    apply("text_popup", "font_size", &mut |v| parse_in_range(v, 8u32..=48, &mut config.text_popup.font_size));
     apply("text_popup", "padding_x", &mut |v| parse_in_range(v, 0u32..=256, &mut config.text_popup.padding_x));
     apply("text_popup", "padding_y", &mut |v| parse_in_range(v, 0u32..=256, &mut config.text_popup.padding_y));
     apply("text_popup", "opacity_percent", &mut |v| parse_in_range(v, 0u32..=100, &mut config.text_popup.opacity_percent));
 
     apply("autoswitch", "enable", &mut |v| {
         parse_bool(v, &mut config.autoswitch.enable)
-    });
-    apply("autoswitch", "enter", &mut |v| {
-        let s = v.trim_matches('"').to_lowercase();
-        if matches!(s.as_str(), "native" | "en") {
-            config.autoswitch.enter = s;
-            true
-        } else {
-            false
-        }
     });
     apply("autoswitch", "method", &mut |v| {
         let s = v.trim_matches('"').to_lowercase();
@@ -553,10 +544,36 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
             false
         }
     });
+    drop(apply);
+
+    let legacy_enter = sections.get("autoswitch").and_then(|m| m.get("enter")).map(|v| v.trim_matches('"').to_lowercase());
+    let parsed_default = sections.get("autoswitch").and_then(|m| m.get("default_state")).cloned();
+    if let Some(value) = parsed_default {
+        let state = value.trim_matches('"').to_lowercase();
+        if matches!(state.as_str(), "zh" | "en") {
+            config.autoswitch.default_state = state;
+            valid_kv += 1;
+        } else if let Some(section) = sections.get_mut("autoswitch") {
+            section.remove("default_state");
+        }
+    } else if let Some(legacy) = legacy_enter.as_deref() {
+        if matches!(legacy, "native" | "en") {
+            config.autoswitch.default_state = if legacy == "en" { "en" } else { "zh" }.to_string();
+            valid_kv += 1;
+        }
+    }
+    if let Some(section) = sections.get_mut("autoswitch") {
+        let legacy_default_all = matches!(legacy_enter.as_deref(), Some("native" | "en"))
+            && section.get("match").is_some_and(|v| parse_str_list(v) == vec!["*".to_string()]);
+        if legacy_default_all {
+            section.insert("match".to_string(), "[]".to_string());
+            config.autoswitch.match_list.clear();
+        }
+        section.insert("default_state".to_string(), quote_toml_str(&config.autoswitch.default_state));
+    }
 
     for (sec, key, dest) in [
-        ("autoswitch", "match", &mut config.autoswitch.filter.r#match),
-        ("autoswitch", "exclude", &mut config.autoswitch.filter.exclude),
+        ("autoswitch", "match", &mut config.autoswitch.match_list),
         ("ime_comp", "match", &mut config.ime_comp.r#match),
         ("ime_comp", "exclude", &mut config.ime_comp.exclude),
     ] {
@@ -567,11 +584,16 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
     }
 
     // Migrate the immediately previous release's popup default to the new side-by-side placement.
-    // Exact full-default match only; customized offsets/duration are preserved.
+    // Exact full-default match only; customized popup settings are preserved.
     let old_popup_default = sections.get("text_popup").is_some_and(|section| {
         section.get("offset_x").is_some_and(|v| v.as_str() == "8")
             && section.get("offset_y").is_some_and(|v| v.as_str() == "-48")
             && section.get("duration_ms").is_some_and(|v| v.as_str() == "900")
+            && section.get("enable").is_none_or(|v| v.as_str() == "true")
+            && section.get("font_size").is_none_or(|v| v.as_str() == "14")
+            && section.get("padding_x").is_none_or(|v| v.as_str() == "10")
+            && section.get("padding_y").is_none_or(|v| v.as_str() == "6")
+            && section.get("opacity_percent").is_none_or(|v| v.as_str() == "87")
     });
     if old_popup_default {
         config.text_popup = Config::default().text_popup;
@@ -599,8 +621,11 @@ fn parse_config(content: &str) -> Option<Config> {
 fn parse_and_repair(content: &str) -> (Config, Option<String>) {
     let parsed = parse_config_core(content, true);
     let lang = resolve_lang(&parsed.config.tray.language);
+    let deprecated_autoswitch_fields = parsed.sections.get("autoswitch").is_some_and(|section| {
+        section.contains_key("enter") || section.contains_key("exclude")
+    });
     let (merged, missing) = merge_template(&parsed.sections, &parsed.raw_dyn, lang);
-    (parsed.config, (missing > 0).then_some(merged))
+    (parsed.config, (missing > 0 || deprecated_autoswitch_fields).then_some(merged))
 }
 
 pub(crate) fn get_config_path() -> PathBuf {
@@ -745,17 +770,15 @@ fn serialize_fixed_value(sec: &str, key: &str, cfg: &Config) -> Option<String> {
         ("text_popup", "offset_x") => Some(cfg.text_popup.offset_x.to_string()),
         ("text_popup", "offset_y") => Some(cfg.text_popup.offset_y.to_string()),
         ("text_popup", "duration_ms") => Some(cfg.text_popup.duration_ms.to_string()),
+        ("text_popup", "font_size") => Some(cfg.text_popup.font_size.to_string()),
         ("text_popup", "padding_x") => Some(cfg.text_popup.padding_x.to_string()),
         ("text_popup", "padding_y") => Some(cfg.text_popup.padding_y.to_string()),
         ("text_popup", "opacity_percent") => Some(cfg.text_popup.opacity_percent.to_string()),
         ("autoswitch", "enable") => Some(cfg.autoswitch.enable.to_string()),
-        ("autoswitch", "enter") => Some(quote_toml_str(&cfg.autoswitch.enter)),
+        ("autoswitch", "default_state") => Some(quote_toml_str(&cfg.autoswitch.default_state)),
         ("autoswitch", "method") => Some(quote_toml_str(cfg.autoswitch.method.as_str())),
         ("autoswitch", "match") => {
-            Some(format_toml_list(cfg.autoswitch.filter.r#match.iter().map(|s| quote_toml_str(s))))
-        }
-        ("autoswitch", "exclude") => {
-            Some(format_toml_list(cfg.autoswitch.filter.exclude.iter().map(|s| quote_toml_str(s))))
+            Some(format_toml_list(cfg.autoswitch.match_list.iter().map(|s| quote_toml_str(s))))
         }
         ("ime_comp", "match") => {
             Some(format_toml_list(cfg.ime_comp.r#match.iter().map(|s| quote_toml_str(s))))
@@ -996,20 +1019,55 @@ mod tests {
     }
 
     #[test]
+    fn test_autoswitch_legacy_migration() {
+        let legacy_default = "[autoswitch]\nenable = true\nenter = \"native\"\nmethod = \"ime\"\nmatch = [\"*\"]\nexclude = [\"ignored.exe\"]\n";
+        let (cfg, repaired) = parse_and_repair(legacy_default);
+        assert_eq!(cfg.autoswitch.default_state, "zh");
+        assert!(cfg.autoswitch.match_list.is_empty());
+        let fixed = repaired.unwrap();
+        assert!(fixed.contains("default_state = \"zh\""));
+        assert!(fixed.contains("match = []"));
+        assert!(!fixed.contains("enter ="));
+        assert!(!fixed.split("[ime_comp]").next().unwrap().contains("exclude ="));
+
+        let legacy_en_default = "[autoswitch]\nenter = \"en\"\nmethod = \"ime\"\nmatch = [\"*\"]\nexclude = []\n";
+        let (cfg, repaired) = parse_and_repair(legacy_en_default);
+        assert_eq!(cfg.autoswitch.default_state, "en");
+        assert!(cfg.autoswitch.match_list.is_empty());
+        let fixed = repaired.unwrap();
+        assert!(fixed.contains("default_state = \"en\""));
+        assert!(fixed.contains("match = []"));
+
+        let legacy_en = "[autoswitch]\nenter = \"en\"\nmatch = [\"editor.exe\"]\nexclude = [\"ignored.exe\"]\n";
+        let (cfg, repaired) = parse_and_repair(legacy_en);
+        assert_eq!(cfg.autoswitch.default_state, "en");
+        assert_eq!(cfg.autoswitch.match_list, vec!["editor.exe"]);
+        assert!(!cfg.autoswitch.allows("ignored.exe"));
+        let fixed = repaired.unwrap();
+        assert!(fixed.contains("default_state = \"en\""));
+        assert!(fixed.contains("match = [\"editor.exe\"]"));
+        assert!(!fixed.contains("ignored.exe"));
+    }
+
+    #[test]
     fn test_invalid_values_reverted_to_default() {
         let bad = "[tray]\nlanguage = \"fr\"\n[autoswitch]\nenter = \"cn\"\nmethod = \"foo\"\n[caret]\nsize = 0\noffset_x = nan\noffset_y = inf\n[log]\nlevel = \"verbose\"\n";
         let (cfg, repaired) = parse_and_repair(bad);
         assert_eq!(cfg.tray.language, "auto");
-        assert_eq!(cfg.autoswitch.enter, "native");
+        assert_eq!(cfg.autoswitch.default_state, "zh");
         assert_eq!(cfg.autoswitch.method, SwitchMethod::ImeMessage);
         assert_eq!(cfg.caret.size, 5.0);
         assert_eq!(cfg.caret.offset_x, 0.0);
         assert_eq!(cfg.caret.offset_y, 0.0);
         assert_eq!(cfg.caret_methods, Config::default().caret_methods);
         assert_eq!(cfg.log.level, "off");
+        let invalid_font = "[text_popup]\nfont_size = 49\n";
+        let (font_cfg, _) = parse_and_repair(invalid_font);
+        assert_eq!(font_cfg.text_popup.font_size, 14);
         let fixed = repaired.expect("无效项应触发修复回写");
         assert!(fixed.contains("language = \"auto\""));
-        assert!(fixed.contains("enter = \"native\""));
+        assert!(fixed.contains("default_state = \"zh\""));
+        assert!(!fixed.contains("enter ="));
         assert!(fixed.contains("method = \"ime\""));
         assert!(fixed.contains("size = 5"));
         assert!(fixed.contains("level = \"off\""));
@@ -1083,6 +1141,7 @@ mod tests {
         cfg.text_popup.offset_x = 12;
         cfg.text_popup.offset_y = -30;
         cfg.text_popup.duration_ms = 1200;
+        cfg.text_popup.font_size = 21;
         cfg.text_popup.padding_x = 18;
         cfg.text_popup.padding_y = 9;
         cfg.text_popup.opacity_percent = 63;
@@ -1091,10 +1150,10 @@ mod tests {
             vec![DetectionSource::MsaaCaret, DetectionSource::GuiInfo],
         );
         cfg.autoswitch.enable = false;
-        cfg.autoswitch.enter = "en".to_string();
+        cfg.autoswitch.default_state = "en".to_string();
         cfg.autoswitch.method = SwitchMethod::SimulateShift;
-        cfg.autoswitch.filter.r#match = vec!["notepad.exe".to_string(), "code.exe".to_string()];
-        cfg.autoswitch.filter.exclude = vec!["zed.exe".to_string()];
+        cfg.autoswitch.match_list = vec!["notepad.exe".to_string(), "code.exe".to_string()];
+
         cfg.ime_comp.r#match = vec!["zed.exe".to_string(), "wezterm-gui.exe".to_string()];
         cfg.ime_comp.exclude = vec!["demo.exe".to_string()];
         cfg.log.level = "debug".to_string();
@@ -1151,6 +1210,12 @@ mod tests {
             text.contains("offset_x = 12") && text.contains("offset_y = -14")
         }));
 
+        let old_config = "[text_popup]\nenable = true\noffset_x = 13\noffset_y = -14\nduration_ms = 900\npadding_x = 10\npadding_y = 6\nopacity_percent = 87\n";
+        let (with_default_size, repaired) = parse_and_repair(old_config);
+        assert_eq!(with_default_size.text_popup.font_size, 14);
+        assert_eq!(with_default_size.text_popup.offset_x, 13);
+        assert!(repaired.is_some_and(|text| text.contains("font_size = 14")));
+
         let custom = "[text_popup]\noffset_x = 8\noffset_y = -48\nduration_ms = 1200\n";
         let (preserved, _) = parse_and_repair(custom);
         assert_eq!(preserved.text_popup.offset_x, 8);
@@ -1158,6 +1223,14 @@ mod tests {
         assert_eq!(preserved.text_popup.duration_ms, 1200);
         assert_eq!(preserved.text_popup.padding_x, 10);
         assert_eq!(preserved.text_popup.opacity_percent, 87);
+
+        let customized = "[text_popup]\nenable = true\noffset_x = 8\noffset_y = -48\nduration_ms = 900\nfont_size = 21\npadding_x = 16\npadding_y = 6\nopacity_percent = 63\n";
+        let (preserved, _) = parse_and_repair(customized);
+        assert_eq!(preserved.text_popup.offset_x, 8);
+        assert_eq!(preserved.text_popup.offset_y, -48);
+        assert_eq!(preserved.text_popup.font_size, 21);
+        assert_eq!(preserved.text_popup.padding_x, 16);
+        assert_eq!(preserved.text_popup.opacity_percent, 63);
     }
 
     #[test]

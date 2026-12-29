@@ -10,11 +10,11 @@ A lightweight, real-time Windows input method and Caps Lock indicator. It displa
 
 ## Features
 
-When an editable caret is first detected, a brief `A`, `中`, or `英` popup appears nearby. Caret movement within the same focus only moves it; a state change shows it again. Configure its offset and duration in `[text_popup]` or Settings.
+When an editable caret is first detected, a brief `A`, `中`, or `英` popup appears nearby. Caret movement within the same focus only moves it; a state change shows it again. Configure its offset, duration, text size, padding, and opacity in `[text_popup]` or Settings.
 
 - **Multi-language & Caps Lock Indicator**: Customize indicator colors per language using ISO 639-1 codes (`en`, `zh`, `ja`, `ko`, `fr`, `de`, etc.), plus a high-priority `caps` color that overrides language colors when Caps Lock is active. Unconfigured or `"off"` states are hidden automatically.
 - **Caret Following**: Displays a colored dot near the text caret across Notepad, VS Code, Chrome, Windows Terminal, Zed, WeChat, and more.
-- **Auto Switch**: Automatically switches to your native IME language (zh/ja/ko, or `"en"` if configured) when entering an input field, and switches back to English when leaving—ideal for shortcut-heavy apps like Photoshop or After Effects. Configure wildcard `match` and `exclude` rules per executable.
+- **Auto Switch**: On foreground app changes, unlisted apps use the default Chinese or English state. Apps in the exception list use the opposite state; its title changes with the default. Automatic switching writes only on Chinese input layouts; other layouts are left alone. The list matches executable names with wildcards.
 - **Graphical Settings**: Open from the tray menu to preview and tune the indicator in real time. Drag the crosshair onto a window to pick its program name; changes apply immediately.
 - **Config File**: `config.toml` is still directly editable, with automatic completion of missing keys and fallback for invalid values.
 

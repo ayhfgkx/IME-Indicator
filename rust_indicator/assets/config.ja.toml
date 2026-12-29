@@ -44,16 +44,16 @@ offset_x = 12
 offset_y = -14
 # 表示時間（ミリ秒）
 duration_ms = 900
+font_size = 14             # 文字サイズ（論理 px、8–48）
 padding_x = 10            # 左右の文字余白（論理 px）
 padding_y = 6             # 上下の文字余白（論理 px）
 opacity_percent = 87      # ポップアップ全体の不透明度（0–100）
 
 [autoswitch]
 enable = true          # 自動切替の初期状態（トレイメニューで切替可）
-enter = "native"       # 入力欄に入った時: "native" (日/中/韓) / "en" 英語（離脱時は常に英語）
-method = "ime"         # 切替方式: "ime" は IME 制御メッセージ送信 / "shift" は Shift キー / "ctrl_space" は Ctrl+Space を模擬（キーのみ反応する IME 向け）
-match = ["*"]          # 対象リスト：exe ファイル名のみ（フルパス不要）。ワイルドカード * / ? 可
-exclude = []           # 除外リスト（同じく exe 名のみ；一致したアプリは自動切替しない）
+default_state = "zh"  # デフォルト入力状態: zh / en
+method = "ime"         # 切替方法: ime / shift / ctrl_space
+match = []              # 例外アプリはデフォルトと逆の状態に切替。exe 名のみ、* / ? 可
 
 [ime_comp]
 # 注入チャネル: imecomp_payload.dll を注入して IME 変換ウィンドウ（優先）または

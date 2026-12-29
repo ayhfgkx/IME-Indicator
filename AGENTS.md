@@ -1,12 +1,12 @@
 # AGENTS.md
 
-Windows 输入法多语言与大写锁定状态指示工具：在文本光标旁以彩色小点提示当前输入语言（ISO 639-1 语言码）及 `caps` 大写锁定状态，并支持按程序名单自动切换原生语言/英文。托盘进程常驻后台，图形设置窗口以独立进程按需拉起。
+Windows 输入法多语言与大写锁定状态指示工具：在文本光标旁以彩色小点提示当前输入语言（ISO 639-1 语言码）及 `caps` 大写锁定状态，并支持按前台程序自动切换中文/英文：未命中名单使用默认状态，命中例外名单使用相反状态。托盘进程常驻后台，图形设置窗口以独立进程按需拉起。
 
 仓库含两个实现：`rust_indicator/`（主力，所有新功能与修复只进此目录）与 `python_indicator/`（早期原型，仅作 Win32 调用参考）。
 
 ## 构建、测试与排查
 
-以下命令均在 `rust_indicator/` 目录下执行：
+按当前仓库工作约束，不在本机运行 Rust/Cargo。修改后可运行 `git diff --check`；Windows tests/release 由 `.github/workflows/windows-rust.yml` 验证。以下 Cargo 命令仅作手动开发参考，不代表本任务在本机执行：
 
 ```powershell
 cargo run              # 调试运行托盘与指示器（windows 子系统无控制台输出）
@@ -33,7 +33,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 宿主由主线程和检测线程协作：
 
 1. **主线程**：托盘消息循环（`tray.rs`，`Shell_NotifyIconW`），同时承载 `WM_COPYDATA` 跨进程命令。
-2. **检测线程（`run_detector_loop`）**：每 `100ms` 读取输入语言与 CapsLock 状态（`resolve_color`）→ 判定并执行自动切换 → 跑文本 caret 探测管线；期间按配置的 caret 跟踪间隔复用新鲜位置刷新 overlay。
+2. **检测线程（`run_detector_loop`）**：每 `100ms` 读取输入语言与 CapsLock 状态（`resolve_color`），并仅在前台程序/输入布局或自动切换规则变化时应用目标状态；随后跑文本 caret 探测管线，并按配置的 caret 跟踪间隔复用新鲜位置刷新 overlay。
 
 设置窗口是独立进程（cpui 事件循环）；它持有配置草稿，通过 IPC 让宿主预览/落盘/重启。Raw Input 活动监听独立维护静默时间和按键翻转自动切换的左键松开闸门。
 
@@ -44,7 +44,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 | `main.rs` | 线程编排、`SharedState`、`resolve_color`（`caps` 高优覆盖语言色） |
 | `caret_detector.rs` | 五路光标探测管线与只读文档门控 |
 | `ime_detector.rs` | 键盘布局语言码提取、CJK IME 原生/英文态探测、`ImeTracker` 防抖、`caps_lock_on` |
-| `ime_switcher.rs` | 进入/离开输入框的自动切换状态机，按配置下发 IME 消息或模拟 Shift / Ctrl+空格 |
+| `ime_switcher.rs` | 按前台程序、输入布局与规则代数去重的自动切换状态机，按配置下发 IME 消息或模拟 Shift / Ctrl+空格 |
 | `ime_comp.rs` & `payload_ime/` | 针对自绘应用的 DLL 注入通道与共享内存读取 |
 | `dpi.rs` | `PER_MONITOR_AWARE_V2` 下的多屏物理坐标与字高换算 |
 | `overlay.rs` | GDI+ 分层窗口绘制与位置更新（按上次状态缓存跳过重复重绘） |
@@ -81,10 +81,10 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 ### 3. 输入语言、CapsLock 与自动切换（`ime_detector.rs` / `ime_switcher.rs`）
 
 - **语言探测两层解耦**：先由 `GetKeyboardLayout` + `GetLocaleInfoW(LOCALE_SISO639LANGNAME)` 取 ISO 639-1 语言码（`ImeTracker` 缓存布局并做连续超时防抖）；对中日韩（`zh`/`ja`/`ko`）等 IME 布局再经 `ImmGetDefaultIMEWnd` + `WM_IME_CONTROL`（`IMC_GETOPENSTATUS` / `IMC_GETCONVERSIONMODE`）以 `IME_CMODE_NATIVE` 区分原生输入态与英文态（英文态统一归为 `en`）。`open==0` 默认判英文以兼容微信假镜像；但若 open 持续为 0 期间观测到 NATIVE 位翻转（小狼毫类 IME），则转为按 `conv` 判定，直到 open 恢复为 1 或切换窗口/布局后重置。
+- **自动切换规则**：`[autoswitch] default_state` 只允许 `zh` / `en`，默认 `zh`；空 `match` 表示所有前台程序使用默认状态，命中 `match` 的程序使用相反状态。按前台 exe、输入布局或规则代数变化触发一次，不按 `100ms` 轮询反复覆盖手动切换。自动写入仅针对中文主语言布局 `0x004`；英文布局保持英文，日/韩等其他布局不改写。
 - **切换实测约束**：
-  - 切原生语言（`enter = "native"`）必须将 `open = 1` 与 `conv = NATIVE` **同时压入**（新版微软拼音会忽略单发）。
+  - 中文布局切中文需将 `open = 1` 与 `conv = NATIVE` **同时压入**（新版微软拼音会忽略单发）。
   - 切英文仅压 `open = 0`（微信英文态下 `conv` 为 CUAS 假镜像）。
-  - 纯英文键盘布局按 `GetKeyboardLayout` 主语言 `0x009` 判定跳过（`ImmIsIME` 实测不可靠）。
 - **切换方式（`[autoswitch] method`）**：
   - `"ime"`（默认）：按上述规则对默认 IME 窗口下发 `WM_IME_CONTROL`。
   - `"shift"` / `"ctrl_space"`：模拟一次 Shift 或 Ctrl+空格 按下+抬起翻转中英文，用于只响应这些按键的输入法（如豆包）。按键是翻转而非置位，必须先比对本拍探测到的语言与目标是否一致，已处于目标态则不发。
@@ -103,14 +103,15 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 - **关闭语义**：用户 Alt+F4 / 关闭按钮 / Esc 默认仅隐藏，进程常驻，托盘可再唤出；宿主退出时向其存活窗口投递携带魔数 `HOST_QUIT_WPARAM` 的 `WM_CLOSE`，设置窗据此真正退出。若宿主已不在（`Local\ime_indicator_instance` 不可打开），关闭即退出——没有托盘入口可以唤回。
 - **IPC（`WM_COPYDATA`）**：`PreviewToml`（内存预览）、`ReloadDisk`（从磁盘重载）、`RestartHost`、`RestartHostElevated`（宿主侧触发 UAC）。设置窗 HWND 发布到 `Local\ime_indicator_settings_hwnd` 供置前/显隐/退出关闭查询。命令用 `SendMessageTimeoutW`（1s 超时），返回 `Sent` / `HostNotFound` / `SendRejected` 三态；提权宿主会因 UIPI 拒绝低权限设置窗的消息，界面须区分提示。
 - **配置草稿同步（`gui/sync.rs`）**：设置窗持有 `draft` 与 `initial`。离散修改（开关、增删项、选项）立即 `save_config` 落盘并通知宿主；连续修改（滑块、数字框、调色盘、舞台拖拽）30ms 节流发 `PreviewToml`，停止 350ms 后防抖落盘。窗口隐藏/退出前 `flush_if_dirty`，保证不丢改动。侧栏底部显示「已保存 / 预览中」并可在有改动时一键还原。
-- **页面**：`gui/pages/` 下为「指示器」（文本 caret 预览、语言色表、大小/偏移）、「自动切换」（关闭/原生/英文三段式与进程名单）、「探测规则」（按 exe 定制光标探测方法顺序 + `ime_comp` 注入名单）、「系统」（开机自启、托盘、语言、日志级别、采样间隔、重启宿主）、「关于」（更新、使用说明、友链）。页面只产出 `PageChange` / `PageOutcome`，不直接碰 IPC。
+- **页面**：`gui/pages/` 下为「指示器」（文本 caret 预览、语言色表、大小/偏移）、「自动切换」（开关、默认中/英状态、动态命名的反向例外名单；切换方式卡暂时隐藏但配置与执行逻辑保留）、「探测规则」（按 exe 定制光标探测方法顺序 + `ime_comp` 注入名单）、「系统」（开机自启、托盘、语言、日志级别、采样间隔、重启宿主）、「关于」（更新、使用说明、友链）。页面只产出 `PageChange` / `PageOutcome`，不直接碰 IPC。
 - **拖动拾取（`gui/picker.rs`）**：`SetCapture` 主窗 → 每 16ms `GetCursorPos` → `WindowFromPoint` → 跳过自身进程与 DWM cloaked 幽灵窗 → `GetAncestor(GA_ROOT)` → 解析 exe 名 → cpui 叠加窗画描边与信息（不在目标窗口 DC 上落笔）。松手按发起拾取的输入框写回，Esc 取消。
 - **窗口外壳（`gui/win_frame.rs`）**：cpui/winit 无边框窗口 + Win32 轻量子类化处理 `WM_NCCALCSIZE` / `WM_NCHITTEST`（边缘缩放、标题栏拖动、最小化/最大化/关闭按钮），并同步 DWM 圆角与暗色模式。主窗依赖 `WS_CAPTION` 识别，不能取「线程内首个可见窗口」——会命中 winit 内部消息窗。
 - **自动更新（`updater.rs`）**：请求 GitHub `releases/latest`，直连失败回退 `gh-proxy.org`；只接受以 `.exe` 结尾的 release 资产。下载到 `<exe>.new`，把当前 exe 改名为 `<exe>.old*`，再把新文件改名为当前 exe；下次启动 `cleanup_old_exe` 清理旧备份。下载完成由「关于」页通知宿主重启。
 
 ## 发布与参考文档
 
-- **发版**：无 CI。同步更新 `rust_indicator/Cargo.toml` 的 `version` 并提交「版本 vX.Y.Z」，随后编译 release exe 手动上传至 GitHub Releases。release 资产名必须以 `.exe` 结尾——「关于」页自动更新只挑选第一个 `.exe` 附件；版本号显示取自 Cargo 版本。
+- **Windows CI**：`.github/workflows/windows-rust.yml` 在推送/PR 时运行 Rust tests 与 release 构建，并上传 Windows x64 artifact；Win32 视觉和真实 IME 行为仍需桌面实测。
+- **发版**：同步更新 `rust_indicator/Cargo.toml` 的 `version` 并提交「版本 vX.Y.Z」，按需从已验证构建发布 exe 至 GitHub Releases。release 资产名必须以 `.exe` 结尾——「关于」页自动更新只挑选第一个 `.exe` 附件；版本号显示取自 Cargo 版本。
 - **设计文档**：
   - `docs/superpowers/specs/2026-09-18-caret-editable-check-design.md`（只读文档门控设计）
   - `docs/superpowers/specs/2026-11-29-ime-comp-in-methods-design.md`（`ime_comp` 纳入 `methods` 调序设计）

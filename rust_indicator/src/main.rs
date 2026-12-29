@@ -18,6 +18,8 @@ mod tray;
 mod updater;
 mod win_ctx;
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -365,7 +367,7 @@ impl DetectorWorker {
         // 左键闸门只在按键翻转方式下有用，其余方式不解码 Raw Input 鼠标事件
         self.monitor
             .set_left_release_tracking(auto && key_toggle.is_some());
-        let probe = if cfg.caret.enable || cfg.text_popup.enable || auto {
+        let probe = if cfg.caret.enable || cfg.text_popup.enable {
             let (methods, ime_comp_allowed) = caret_probe_args(cfg, snap.as_ref());
             let started = Instant::now();
             let probe = self
@@ -382,8 +384,6 @@ impl DetectorWorker {
         };
 
         let editable_pos = probe.as_ref().and_then(|p| p.editable_pos());
-        let editable_focus = probe.as_ref().and_then(|p| p.editable_focus());
-
         let source = probe.as_ref().map_or(DetectionSource::None, |p| p.source);
         let readonly = probe.as_ref().is_some_and(|p| p.readonly_doc);
         let raw_xy = probe.as_ref().and_then(|p| p.pos).map(|p| (p.0, p.1));
@@ -396,29 +396,27 @@ impl DetectorWorker {
             );
         }
 
-        let app_allows = snap
+        let app_matches = snap
             .as_ref()
             .and_then(|s| s.exe.as_deref())
-            .is_none_or(|e| cfg.autoswitch.allows(e));
+            .is_some_and(|e| cfg.autoswitch.allows(e));
         if let Some((target, ctx)) = self.switcher.update(
             snap.as_ref(),
-            editable_focus,
             auto,
-            app_allows,
-            cfg.autoswitch.enter_native(),
+            app_matches,
+            cfg.autoswitch.default_is_zh(),
+            autoswitch_signature(cfg),
         ) {
-            if let Some(toggle) = key_toggle {
+            if !ime_switcher::supports_chinese_layout(ctx.primary_lang) {
+                // 自动切换只处理中文布局下的中文/英文；英文布局保持英文，其他布局不改写。
+            } else if let Some(toggle) = key_toggle {
                 // 方向在松手执行时按真实状态再判：按键是翻转，按住期间焦点/语言都可能再变
                 self.monitor.post_on_left_release(
                     ime_switcher::make_toggle_task(target, ctx.focus_hwnd, toggle),
                 );
-            } else {
+            } else if ime_detector::probe_lang(ctx).is_none_or(|current| ime_switcher::toggle_needed(target, current)) {
                 ime_switcher::apply_ime_message(ctx, target);
-                let lang = if target {
-                    self.ime_detector.detect(snap.as_ref())
-                } else {
-                    LangCode::EN
-                };
+                let lang = if target { self.ime_detector.detect(snap.as_ref()) } else { LangCode::EN };
                 self.current_lang = lang;
                 self.color = resolve_color(cfg, lang);
             }
@@ -462,7 +460,7 @@ impl DetectorWorker {
                     self.popup_deadline = Some(Instant::now() + Duration::from_millis(cfg.text_popup.duration_ms));
                 }
                 if self.popup_deadline.is_some_and(|deadline| Instant::now() < deadline) {
-                    self.popup_overlay.update_text(&signature.1, x, y, h, self.color, cfg.text_popup.padding_x, cfg.text_popup.padding_y, cfg.text_popup.opacity_percent);
+                    self.popup_overlay.update_text(&signature.1, x, y, h, self.color, cfg.text_popup.font_size, cfg.text_popup.padding_x, cfg.text_popup.padding_y, cfg.text_popup.opacity_percent);
                     self.popup_overlay.set_visible(true);
                 } else {
                     self.popup_overlay.set_visible(false);
@@ -503,7 +501,7 @@ impl DetectorWorker {
                 if let Some((_, label)) = self.popup_signature.as_ref()
                     && self.popup_deadline.is_some_and(|d| Instant::now() < d)
                 {
-                    self.popup_overlay.update_text(label, x, y, h, self.color, self.watcher.cfg.text_popup.padding_x, self.watcher.cfg.text_popup.padding_y, self.watcher.cfg.text_popup.opacity_percent);
+                    self.popup_overlay.update_text(label, x, y, h, self.color, self.watcher.cfg.text_popup.font_size, self.watcher.cfg.text_popup.padding_x, self.watcher.cfg.text_popup.padding_y, self.watcher.cfg.text_popup.opacity_percent);
                     self.popup_overlay.set_visible(true);
                 }
             } else if self.popup_signature.is_some() {
@@ -520,7 +518,17 @@ impl DetectorWorker {
     }
 }
 
-/// 从当前前景快照解析本拍光标探测管线与 `ime_comp` 准入标志
+/// 仅跟踪自动切换规则本身，避免保存无关设置时覆盖用户手动状态。
+fn autoswitch_signature(cfg: &config::Config) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    cfg.autoswitch.enable.hash(&mut hasher);
+    cfg.autoswitch.default_state.hash(&mut hasher);
+    cfg.autoswitch.method.as_str().hash(&mut hasher);
+    cfg.autoswitch.match_list.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 从当前前台快照解析光标探测管线与 `ime_comp` 准入标志。
 fn caret_probe_args<'a>(
     cfg: &'a config::Config,
     snap: Option<&ForegroundSnapshot>,
