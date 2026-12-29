@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -62,13 +63,40 @@ pub fn log_slow_detail(label: &str, since: Instant, detail: impl FnOnce() -> Str
     }
 }
 
-/// 变化节流的 debug 日志：轮询期间内容未变化时不重复刷盘
+/// 采样需显式启用，且只在 debug/trace 级别写入。
+pub fn caret_profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("IME_CARET_PROFILE").is_some_and(|v| v == "1"))
+        && log_enabled!(Level::Debug)
+}
+
+/// exe 仅取已有快照中的文件名，十六进制编码以保证日志字段可解析。
+pub fn log_caret_profile(phase: &str, elapsed_us: u128, exe: &str, source: &str, hit: bool, state: &str, valid: bool) {
+    use std::fmt::Write as _;
+    let mut exe_hex = String::new();
+    for byte in exe.as_bytes() {
+        let _ = write!(exe_hex, "{byte:02x}");
+    }
+    debug!("[caret-profile] phase={phase} us={elapsed_us} exe_hex={exe_hex} source={source} hit={hit} state={state} valid={valid}");
+}
+
+/// 按调用点分别记录最近一条 debug 日志，避免不同探测点交替输出时去重失效。
+#[track_caller]
 pub fn dlog(msg: String) {
-    static LAST: Mutex<String> = Mutex::new(String::new());
-    let mut prev = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *prev != msg {
+    if !log_enabled!(Level::Debug) {
+        return;
+    }
+    type CallSite = (&'static str, u32, u32);
+    static LAST: OnceLock<Mutex<HashMap<CallSite, String>>> = OnceLock::new();
+    let caller = std::panic::Location::caller();
+    let key = (caller.file(), caller.line(), caller.column());
+    let mut previous = LAST
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if previous.get(&key) != Some(&msg) {
         debug!("{msg}");
-        *prev = msg;
+        previous.insert(key, msg);
     }
 }
 

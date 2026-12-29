@@ -58,8 +58,10 @@ impl LangCode {
 
 /// 输入语言探测器（检测线程独占持有，内置基础布局缓存与连续超时防抖）
 pub struct ImeDetector {
-    /// 防抖键：前台窗口句柄 + 键盘布局，任一变化即重置防抖
+    /// 防抖键：前台窗口、输入焦点和键盘布局，任一变化即重置防抖
     last_fore: usize,
+    last_focus: usize,
+    last_ime_focus: usize,
     last_langid: u16,
     last_good: Option<LangCode>,
     failures: u8,
@@ -70,12 +72,19 @@ pub struct ImeDetector {
     conv_takeover: bool,
     /// open==0 期间上一拍的 NATIVE 位，用于观测翻转
     last_native: Option<bool>,
+    known: bool,
+    fresh: bool,
+    last_raw: Option<(usize, Option<usize>, Option<usize>)>,
+    log_next_readback: Option<bool>,
+    pending_readback: bool,
 }
 
 impl ImeDetector {
     pub const fn new() -> Self {
         Self {
             last_fore: 0,
+            last_focus: 0,
+            last_ime_focus: 0,
             last_langid: 0,
             last_good: None,
             failures: 0,
@@ -83,11 +92,29 @@ impl ImeDetector {
             base_code: LangCode::EN,
             conv_takeover: false,
             last_native: None,
+            known: false,
+            fresh: false,
+            last_raw: None,
+            log_next_readback: None,
+            pending_readback: false,
         }
     }
 
+    pub fn log_next_readback(&mut self, target: bool) {
+        self.log_next_readback = Some(target);
+        self.pending_readback = true;
+        self.known = false;
+        self.fresh = false;
+    }
+    pub fn is_known(&self) -> bool { self.known }
+    pub fn is_fresh(&self) -> bool { self.fresh }
+    pub fn is_pending_readback(&self) -> bool { self.pending_readback }
+    pub fn cached_lang(&self) -> Option<LangCode> { self.last_good }
+
     /// 探测当前前台窗口的实际输入语言（所有 IME 的英文态统一归为 LangCode::EN）
     pub fn detect(&mut self, snap: Option<&ForegroundSnapshot>) -> LangCode {
+        self.known = false;
+        self.fresh = false;
         let Some(ctx) = snap else {
             return LangCode::EN;
         };
@@ -101,8 +128,17 @@ impl ImeDetector {
             code
         };
 
+        self.reset_on_context_change(
+            ctx.fore.0 as usize,
+            ctx.focus_hwnd.0 as usize,
+            ctx.ime_focus_hwnd.0 as usize,
+            ctx.langid,
+        );
+
         // 非中日韩布局均为纯键盘直输，无需查 IME 窗口
         if !is_cjk_layout(ctx.primary_lang) {
+            self.known = true;
+            self.fresh = true;
             self.last_fore = ctx.fore.0 as usize;
             self.last_langid = ctx.langid;
             self.last_good = Some(base_code);
@@ -110,32 +146,59 @@ impl ImeDetector {
             return base_code;
         }
 
-        // 前台窗口/布局变化时，防抖与「conv 接管」状态一并重置，再探测本拍
-        let fore_key = ctx.fore.0 as usize;
-        if self.last_fore != fore_key || self.last_langid != ctx.langid {
-            self.last_fore = fore_key;
-            self.last_langid = ctx.langid;
+        let ime_hwnd = ctx.default_ime_wnd();
+        let (open, conv) = read_ime_raw(ime_hwnd);
+        let raw = (ime_hwnd.0 as usize, open, conv);
+        if self.log_next_readback.is_some() || self.last_raw != Some(raw) {
+            log::debug!("[ime_detector] 只读状态 前台=0x{:x} 焦点=0x{:x} IME窗口=0x{:x} LANGID=0x{:04x} open={open:?} conversion={conv:?}（None=超时/错误；0 是有效值）", ctx.fore.0 as usize, ctx.focus_hwnd.0 as usize, raw.0, ctx.langid);
+            self.last_raw = Some(raw);
+        }
+        let probed = state_from_raw(open, conv, ctx.primary_lang)
+            .and_then(|state| self.resolve_state(state, base_code));
+        if let Some(target) = self.log_next_readback.take() {
+            log::debug!("[ime_detector] SET 后常规回读 目标={} 本拍={probed:?} 一致={}（读数不能证明实际生效；不一致也可能是手动切换，不自动重试）", if target { "zh" } else { "en" }, probed.is_some_and(|v| if target { v == LangCode::ZH } else { v == LangCode::EN }));
+        }
+        self.finish_probe(probed)
+    }
+
+    fn reset_on_context_change(&mut self, fore: usize, focus: usize, ime_focus: usize, langid: u16) {
+        if (self.last_fore, self.last_focus, self.last_ime_focus, self.last_langid)
+            != (fore, focus, ime_focus, langid)
+        {
+            self.last_fore = fore;
+            self.last_focus = focus;
+            self.last_ime_focus = ime_focus;
+            self.last_langid = langid;
             self.last_good = None;
             self.failures = 0;
+            self.last_raw = None;
+            self.log_next_readback = None;
+            self.pending_readback = false;
             self.conv_takeover = false;
             self.last_native = None;
         }
+    }
 
-        let probed = match probe_ime_state(ctx) {
-            Some(state) => self.resolve_state(state, base_code),
-            None => None,
-        };
-
+    fn finish_probe(&mut self, probed: Option<LangCode>) -> LangCode {
+        self.known = false;
+        self.fresh = false;
         match probed {
             Some(code) => {
+                self.pending_readback = false;
+                self.known = true;
+                self.fresh = true;
                 self.last_good = Some(code);
                 self.failures = 0;
                 code
             }
             None => {
                 self.failures = self.failures.saturating_add(1);
+                if self.pending_readback {
+                    return LangCode::EN;
+                }
                 if self.failures <= MAX_CONSECUTIVE_FAILURES {
                     if let Some(prev) = self.last_good {
+                        self.known = true;
                         return prev;
                     }
                 }
@@ -216,18 +279,20 @@ struct ImeState {
 /// 读取一拍 IME 窗口状态；open==1 时 conv 不合法视为探测失败（交防抖），
 /// open==0 时 conv 仅用于翻转观测，缺失不改变默认英文判定。
 fn read_ime_state(ime_hwnd: HWND, primary: u16) -> Option<ImeState> {
-    let open =
-        send_message_timeout(ime_hwnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0, IME_QUERY_TIMEOUT_MS)?
-            != 0;
-    let conv = send_message_timeout(
-        ime_hwnd,
-        WM_IME_CONTROL,
-        IMC_GETCONVERSIONMODE,
-        0,
-        IME_QUERY_TIMEOUT_MS,
-    )
-    .map(|v| v as u32)
-    .filter(|&m| is_plausible_conversion_mode(primary, m));
+    let (open, conv) = read_ime_raw(ime_hwnd);
+    state_from_raw(open, conv, primary)
+}
+
+fn read_ime_raw(ime_hwnd: HWND) -> (Option<usize>, Option<usize>) {
+    if ime_hwnd.0.is_null() { return (None, None); }
+    let open = send_message_timeout(ime_hwnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0, IME_QUERY_TIMEOUT_MS);
+    let conv = open.and_then(|_| send_message_timeout(ime_hwnd, WM_IME_CONTROL, IMC_GETCONVERSIONMODE, 0, IME_QUERY_TIMEOUT_MS));
+    (open, conv)
+}
+
+fn state_from_raw(open: Option<usize>, conv: Option<usize>, primary: u16) -> Option<ImeState> {
+    let open = open? != 0;
+    let conv = conv.map(|v| v as u32).filter(|&m| is_plausible_conversion_mode(primary, m));
     if open && conv.is_none() {
         return None;
     }
@@ -277,6 +342,94 @@ mod tests {
 
     fn state(open: bool, conv: Option<u32>) -> ImeState {
         ImeState { open, conv }
+    }
+
+    #[test]
+    fn transient_failure_retains_known_state_then_expires_and_recovers() {
+        let mut d = ImeDetector::new();
+        assert_eq!(d.finish_probe(Some(LangCode::ZH)), LangCode::ZH);
+        assert!(d.is_known() && d.is_fresh());
+        for _ in 0..MAX_CONSECUTIVE_FAILURES {
+            assert_eq!(d.finish_probe(None), LangCode::ZH);
+            assert!(d.is_known() && !d.is_fresh());
+        }
+        assert_eq!(d.finish_probe(None), LangCode::EN);
+        assert!(!d.is_known() && !d.is_fresh());
+        assert_eq!(d.finish_probe(Some(LangCode::ZH)), LangCode::ZH);
+        assert!(d.is_known() && d.is_fresh());
+    }
+
+    #[test]
+    fn set_pending_readback_keeps_caret_cache_but_hides_language_state() {
+        let mut d = ImeDetector::new();
+        d.finish_probe(Some(LangCode::ZH));
+        d.log_next_readback(false);
+        assert!(!d.is_known());
+        assert!(!d.is_fresh());
+        assert!(d.is_pending_readback());
+        assert_eq!(d.cached_lang(), Some(LangCode::ZH));
+        assert_eq!(d.finish_probe(None), LangCode::EN);
+        assert!(!d.is_known());
+        assert!(d.is_pending_readback());
+        assert_eq!(d.cached_lang(), Some(LangCode::ZH));
+        assert_eq!(d.log_next_readback, Some(false));
+    }
+
+    #[test]
+    fn successful_readback_clears_pending_and_replaces_cache() {
+        let mut d = ImeDetector::new();
+        d.finish_probe(Some(LangCode::ZH));
+        d.log_next_readback(false);
+        assert_eq!(d.finish_probe(Some(LangCode::EN)), LangCode::EN);
+        assert!(!d.is_pending_readback());
+        assert!(d.is_known() && d.is_fresh());
+        assert_eq!(d.cached_lang(), Some(LangCode::EN));
+    }
+
+    #[test]
+    fn context_change_cancels_pending_readback_and_cache() {
+        let mut d = ImeDetector::new();
+        d.reset_on_context_change(1, 2, 3, 4);
+        d.finish_probe(Some(LangCode::ZH));
+        d.log_next_readback(false);
+        d.reset_on_context_change(1, 3, 3, 4);
+        assert!(!d.is_pending_readback());
+        assert_eq!(d.cached_lang(), None);
+        assert_eq!(d.log_next_readback, None);
+    }
+
+    #[test]
+    fn ime_focus_change_cancels_pending_readback_and_cache() {
+        let mut d = ImeDetector::new();
+        d.reset_on_context_change(1, 2, 3, 4);
+        d.finish_probe(Some(LangCode::ZH));
+        d.log_next_readback(false);
+        d.reset_on_context_change(1, 2, 5, 4);
+        assert!(!d.is_pending_readback());
+        assert_eq!(d.cached_lang(), None);
+        assert_eq!(d.log_next_readback, None);
+    }
+
+    #[test]
+    fn cached_state_does_not_cross_focus() {
+        let mut d = ImeDetector::new();
+        d.reset_on_context_change(1, 2, 3, 4);
+        d.finish_probe(Some(LangCode::ZH));
+        d.reset_on_context_change(1, 2, 3, 4);
+        assert_eq!(d.finish_probe(None), LangCode::ZH);
+        assert!(d.is_known());
+        d.reset_on_context_change(1, 3, 3, 4);
+        d.finish_probe(None);
+        assert!(!d.is_known());
+        assert_eq!(d.last_good, None);
+    }
+
+    #[test]
+    fn zero_raw_values_are_valid() {
+        let state = state_from_raw(Some(0), Some(0), LANG_CHINESE).unwrap();
+        assert!(!state.open);
+        assert_eq!(state.conv, Some(0));
+        assert!(state_from_raw(None, Some(0), LANG_CHINESE).is_none());
     }
 
     /// 小狼毫类 IME：open 恒 0、由 conv 控制中英。首拍无法与假镜像区分，

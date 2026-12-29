@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use log::{debug, log_enabled, Level};
+use log::debug;
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
@@ -82,6 +82,7 @@ pub struct CaretProbe {
     pub pos: Option<CaretPos>,
     pub source: DetectionSource,
     pub readonly_doc: bool,
+    pub held: bool,
     pub focus_hwnd: Option<HWND>,
 }
 
@@ -91,10 +92,10 @@ impl CaretProbe {
         (!self.readonly_doc).then_some(self.pos).flatten()
     }
 
-    /// 只有实际探测到可编辑 caret（或有效保持位置）时，焦点句柄才代表输入焦点。
+    /// 保持坐标可继续绘制，但不是新进入编辑焦点的证据。
     /// 普通按钮等非编辑控件也有 `focus_hwnd`，不能仅凭窗口焦点判定为输入框。
     pub fn editable_focus(&self) -> Option<HWND> {
-        self.editable_pos().and_then(|_| self.focus_hwnd)
+        self.editable_pos().filter(|_| !self.held).and(self.focus_hwnd)
     }
 }
 
@@ -183,6 +184,7 @@ impl CaretDetector {
                 pos: None,
                 source: DetectionSource::None,
                 readonly_doc: false,
+                held: false,
                 focus_hwnd: None,
             };
         };
@@ -219,6 +221,7 @@ impl CaretDetector {
                     pos: Some(pos),
                     source: method,
                     readonly_doc,
+                    held: false,
                     focus_hwnd: Some(snap.focus_hwnd),
                 };
             }
@@ -230,6 +233,7 @@ impl CaretDetector {
                 pos: Some(pos),
                 source: DetectionSource::GuiInfo,
                 readonly_doc: false,
+                held: true,
                 focus_hwnd: Some(snap.focus_hwnd),
             };
         }
@@ -238,6 +242,7 @@ impl CaretDetector {
             pos: None,
             source: DetectionSource::None,
             readonly_doc: false,
+            held: false,
             focus_hwnd: Some(snap.focus_hwnd),
         }
     }
@@ -461,22 +466,6 @@ impl CaretDetector {
         }
 
         let focused = self.focused_element(cache)?;
-        // 身份字段只在 debug 级别查询，平时省掉三趟跨进程属性读取；dlog 按内容变化去重
-        if log_enabled!(Level::Debug) {
-            unsafe {
-                if let (Ok(pid), Ok(ct), Ok(cls)) = (
-                    focused.CurrentProcessId(),
-                    focused.CurrentControlType(),
-                    focused.CurrentClassName(),
-                ) {
-                    dlog(format!(
-                        "[uia] 焦点元素 pid={pid} 类型=0x{:x} 类名={}",
-                        ct.0,
-                        cls.to_string()
-                    ));
-                }
-            }
-        }
         unsafe {
             let started = Instant::now();
             let pattern_res = focused.GetCurrentPattern(UIA_TextPatternId);
@@ -763,6 +752,7 @@ mod editable_focus_tests {
             pos: None,
             source: DetectionSource::None,
             readonly_doc: false,
+            held: false,
             focus_hwnd: Some(focus),
         };
         assert!(probe.editable_focus().is_none());
@@ -775,9 +765,13 @@ mod editable_focus_tests {
             pos: Some((10, 20, 18)),
             source: DetectionSource::GuiInfo,
             readonly_doc: false,
+            held: false,
             focus_hwnd: Some(focus),
         };
         assert_eq!(probe.editable_focus(), Some(focus));
+        let held = CaretProbe { held: true, ..probe };
+        assert_eq!(held.editable_pos(), probe.pos);
+        assert_eq!(held.editable_focus(), None);
     }
 
     #[test]
@@ -787,6 +781,7 @@ mod editable_focus_tests {
             pos: Some((10, 20, 18)),
             source: DetectionSource::UiaSelection,
             readonly_doc: true,
+            held: false,
             focus_hwnd: Some(focus),
         };
         assert!(probe.editable_focus().is_none());

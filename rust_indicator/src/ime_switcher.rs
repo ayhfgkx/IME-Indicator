@@ -21,12 +21,17 @@ const CHINESE_PRIMARY_LANG: u16 = 0x004;
 
 /// 每次前台程序、输入布局或规则配置变化时决策一次；同一程序内手动切换不会被轮询反复覆盖。
 pub struct AutoSwitcher {
-    last_key: Option<(String, u16, u64)>,
+    last_key: Option<(String, usize, u32, u16, u64)>,
+    covered_focus: Option<usize>,
+    retry_focus: Option<usize>,
+    attempts: u8,
 }
+
+const MAX_ATTEMPTS: u8 = 3;
 
 impl AutoSwitcher {
     pub const fn new() -> Self {
-        Self { last_key: None }
+        Self { last_key: None, covered_focus: None, retry_focus: None, attempts: 0 }
     }
 
     pub fn update<'a>(
@@ -36,28 +41,51 @@ impl AutoSwitcher {
         matched: bool,
         default_is_zh: bool,
         rule_generation: u64,
+        editable_focus: Option<HWND>,
     ) -> Option<(bool, &'a ForegroundSnapshot)> {
         if !enabled {
-            self.last_key = None;
+            *self = Self::new();
             return None;
         }
-
-        let Some(ctx) = snap else {
-            // 锁屏或桌面切换时复位；回到应用后重新应用一次目标状态。
-            self.last_key = None;
-            return None;
-        };
-
-        let exe = ctx.exe.as_deref().unwrap_or("").to_lowercase();
-        let key = (exe, ctx.primary_lang, rule_generation);
-        if self.last_key.as_ref() == Some(&key) {
-            return None;
+        // 短暂丢失窗口/进程名不是一次新的前台进入，也不能据此应用默认规则。
+        let ctx = snap?;
+        let exe = ctx.exe.as_ref()?.to_lowercase();
+        let key = (exe, ctx.fore.0 as usize, ctx.tid, ctx.langid, rule_generation);
+        let editable = editable_focus.map(|hwnd| hwnd.0 as usize);
+        let changed = self.last_key.as_ref() != Some(&key);
+        let entered = editable.is_some() && editable != self.covered_focus;
+        let focus = ctx.focus_hwnd.0 as usize;
+        let retry = self.retry_focus == Some(focus) && self.attempts < MAX_ATTEMPTS;
+        if changed || entered {
+            self.attempts = 0;
+            self.retry_focus = None;
+        } else if self.retry_focus.is_some() && !retry {
+            self.retry_focus = None;
         }
         self.last_key = Some(key);
+        // 前台决策覆盖当前 HWND，即使首拍漏探，恢复时也不能再覆盖手动切换。
+        if changed || entered {
+            self.covered_focus = editable.or(Some(focus));
+        }
+        if !changed && !entered && !retry {
+            return None;
+        }
+        self.attempts += 1;
+        self.retry_focus = None;
+        debug!("[ime_switcher] 决策 前台=0x{:x} 可编辑焦点={editable:?} 前台或规则变化={changed} 进入编辑焦点={entered}", ctx.fore.0 as usize);
 
         // 在中文布局上，true 表示中文原生态，false 表示英文。
         let target_native = target_is_native(default_is_zh, matched);
         Some((target_native, ctx))
+    }
+
+    pub fn failed(&mut self, ctx: &ForegroundSnapshot) {
+        if self.attempts < MAX_ATTEMPTS {
+            self.retry_focus = Some(ctx.focus_hwnd.0 as usize);
+            debug!("[ime_switcher] 失败，允许短暂重试 {}/{}", self.attempts, MAX_ATTEMPTS);
+        } else {
+            debug!("[ime_switcher] 已达重试上限 {MAX_ATTEMPTS}");
+        }
     }
 }
 
@@ -72,27 +100,38 @@ pub fn supports_chinese_layout(primary_lang: u16) -> bool {
 }
 
 fn ime_ctl(ime_wnd: HWND, imc: usize, value: usize) -> Option<usize> {
-    send_message_timeout(ime_wnd, WM_IME_CONTROL, imc, value as isize, IME_SWITCH_TIMEOUT_MS)
+    let result = send_message_timeout(ime_wnd, WM_IME_CONTROL, imc, value as isize, IME_SWITCH_TIMEOUT_MS);
+    debug!("[ime_switcher] IME hwnd=0x{:x} 命令=0x{imc:x} 参数=0x{value:x} {} 返回={result:?}", ime_wnd.0 as usize, if result.is_some() { "已送达" } else { "超时或错误" });
+    result
 }
 
 /// 下发中文原生态或英文目标。新版微软拼音要求 `open=1` 与 `conv=NATIVE` 一起设置；
 /// 英文态只压 `open=0`，避免依赖微信英文态下不可靠的 conversion mode 镜像。
-pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool) {
+pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool, generation: u64, enabled: &std::sync::atomic::AtomicBool) -> bool {
+    let valid = || crate::config::generation() == generation
+        && enabled.load(std::sync::atomic::Ordering::SeqCst)
+        && crate::snapshot_current(Some(ctx));
     let ime_wnd = ctx.default_ime_wnd();
     if ime_wnd.0.is_null() {
-        return;
+        debug!("[ime_switcher] 无默认 IME 窗口，未发送");
+        return false;
     }
-
-    if native {
-        if ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 1).is_none() {
-            return;
-        }
-        if let Some(conv) = ime_ctl(ime_wnd, IMC_GETCONVERSIONMODE, 0) {
-            ime_ctl(ime_wnd, IMC_SETCONVERSIONMODE, (conv & !3) | 1);
+    let delivered = if !valid() {
+        debug!("[ime_switcher] 下发前上下文或配置变化，取消");
+        false
+    } else if native {
+        if ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 1).is_none() || !valid() {
+            false
+        } else if let Some(conv) = ime_ctl(ime_wnd, IMC_GETCONVERSIONMODE, 0) {
+            valid() && ime_ctl(ime_wnd, IMC_SETCONVERSIONMODE, (conv & !3) | 1).is_some()
+        } else {
+            false
         }
     } else {
-        ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 0);
-    }
+        ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 0).is_some()
+    };
+    debug!("[ime_switcher] IME hwnd=0x{:x} SET open={}{} {}（送达不代表生效）", ime_wnd.0 as usize, u8::from(native), if native { "、conversion=NATIVE" } else { "" }, if delivered { "已送达" } else { "未完成（上下文变化或消息超时/错误）" });
+    delivered
 }
 
 /// 按键翻转方式只在实测语言尚未达到目标时发送按键。
@@ -151,19 +190,29 @@ pub fn simulate_ctrl_space() {
 /// 避免鼠标点击换焦时把 Shift/Ctrl+Click 发给应用，或在排队期间翻错方向。
 pub fn make_toggle_task(
     target_native: bool,
-    expected_focus: HWND,
+    expected: &ForegroundSnapshot,
+    generation: u64,
+    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     toggle: fn(),
 ) -> Box<dyn FnOnce() + Send> {
-    let expected_focus = expected_focus.0 as isize;
+    let expected_focus = expected.focus_hwnd.0 as isize;
+    let expected_fore = expected.fore.0 as isize;
+    let expected_langid = expected.langid;
+    let expected_tid = expected.tid;
+    let expected_ime_focus = expected.ime_focus_hwnd.0 as isize;
     Box::new(move || {
         let Some(snap) = ForegroundSnapshot::capture() else {
             return;
         };
-        if snap.focus_hwnd.0 as isize != expected_focus {
-            return;
-        }
+        let valid = |s: &ForegroundSnapshot| s.fore.0 as isize == expected_fore
+            && s.focus_hwnd.0 as isize == expected_focus && s.langid == expected_langid
+            && s.tid == expected_tid && s.ime_focus_hwnd.0 as isize == expected_ime_focus
+            && crate::config::generation() == generation
+            && enabled.load(std::sync::atomic::Ordering::SeqCst);
+        if !valid(&snap) { return; }
         if let Some(current) = crate::ime_detector::probe_lang(&snap)
             && toggle_needed(target_native, current)
+            && ForegroundSnapshot::capture().is_some_and(|now| valid(&now))
         {
             toggle();
         }
@@ -217,6 +266,75 @@ mod tests {
     }
 
     #[test]
+    fn window_and_editable_entry_trigger_without_polling_override() {
+        let mut state = AutoSwitcher::new();
+        let mut app = snapshot("chrome.exe", 0x004);
+        let first = HWND(1usize as *mut _);
+        let second = HWND(2usize as *mut _);
+        app.fore = HWND(10usize as *mut _);
+        assert!(state.update(Some(&app), true, false, true, 1, None).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, Some(first)).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, Some(first)).is_none());
+        // 一次探测失败不应把同一输入框误当成新焦点。
+        assert!(state.update(Some(&app), true, false, true, 1, None).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, Some(first)).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, Some(second)).is_some());
+        app.fore = HWND(11usize as *mut _);
+        assert!(state.update(Some(&app), true, false, true, 1, Some(second)).is_some());
+        assert!(state.update(Some(&app), true, false, true, 2, Some(second)).is_some());
+    }
+
+    #[test]
+    fn foreground_covers_late_hit_but_not_another_edit_control() {
+        let mut state = AutoSwitcher::new();
+        let mut app = snapshot("editor.exe", 4);
+        app.focus_hwnd = HWND(1usize as *mut _);
+        let first = Some(app.focus_hwnd);
+        assert!(state.update(Some(&app), true, false, true, 1, None).is_some());
+        assert!(state.update(None, true, false, true, 1, None).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, first).is_none());
+        app.focus_hwnd = HWND(2usize as *mut _);
+        assert!(state.update(Some(&app), true, false, true, 1, None).is_none());
+        let second = Some(app.focus_hwnd);
+        assert!(state.update(Some(&app), true, false, true, 1, second).is_some());
+        assert!(state.update(Some(&app), true, false, true, 2, None).is_some());
+        assert!(state.update(Some(&app), true, false, true, 2, second).is_none());
+    }
+
+    #[test]
+    fn failed_decisions_retry_only_within_limit_and_same_focus() {
+        let mut state = AutoSwitcher::new();
+        let mut app = snapshot("chrome.exe", 4);
+        app.fore = HWND(10usize as *mut _);
+        app.focus_hwnd = HWND(20usize as *mut _);
+        for _ in 0..3 {
+            assert!(state.update(Some(&app), true, false, true, 1, None).is_some());
+            state.failed(&app);
+        }
+        assert!(state.update(Some(&app), true, false, true, 1, None).is_none());
+        app.fore = HWND(11usize as *mut _);
+        assert!(state.update(Some(&app), true, false, true, 1, None).is_some());
+        state.failed(&app);
+        app.focus_hwnd = HWND(21usize as *mut _);
+        assert!(state.update(Some(&app), true, false, true, 1, None).is_none());
+        app.focus_hwnd = HWND(20usize as *mut _);
+        assert!(state.update(Some(&app), true, false, true, 1, None).is_none());
+    }
+
+    #[test]
+    fn successful_decision_does_not_override_manual_changes() {
+        let mut state = AutoSwitcher::new();
+        let app = snapshot("editor.exe", 4);
+        let focus = Some(HWND(2usize as *mut _));
+        assert!(state.update(Some(&app), true, false, true, 1, focus).is_some());
+        // The observed language can change manually; it is not a decision key.
+        assert!(toggle_needed(true, LangCode::EN));
+        assert!(state.update(Some(&app), true, false, true, 1, focus).is_none());
+        assert!(state.update(Some(&app), false, false, true, 1, focus).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, focus).is_some());
+    }
+
+    #[test]
     fn foreground_and_rule_changes_trigger_once() {
         let mut state = AutoSwitcher::new();
         let default_app = snapshot("default.exe", 0x004);
@@ -225,40 +343,40 @@ mod tests {
 
         assert_eq!(
             state
-                .update(Some(&default_app), true, false, true, 1)
+                .update(Some(&default_app), true, false, true, 1, None)
                 .map(|v| v.0),
             Some(true)
         );
         assert!(state
-            .update(Some(&default_app), true, false, true, 1)
+            .update(Some(&default_app), true, false, true, 1, None)
             .is_none());
         assert_eq!(
             state
-                .update(Some(&matched_app), true, true, true, 1)
+                .update(Some(&matched_app), true, true, true, 1, None)
                 .map(|v| v.0),
             Some(false)
         );
         assert!(state
-            .update(Some(&matched_app), true, true, true, 1)
+            .update(Some(&matched_app), true, true, true, 1, None)
             .is_none());
         assert_eq!(
             state
-                .update(Some(&matched_app), true, true, false, 2)
+                .update(Some(&matched_app), true, true, false, 2, None)
                 .map(|v| v.0),
             Some(true)
         );
         assert_eq!(
             state
-                .update(Some(&other_layout), true, true, false, 2)
+                .update(Some(&other_layout), true, true, false, 2, None)
                 .map(|v| v.0),
             Some(true)
         );
         assert!(state
-            .update(Some(&matched_app), false, true, false, 2)
+            .update(Some(&matched_app), false, true, false, 2, None)
             .is_none());
         assert_eq!(
             state
-                .update(Some(&matched_app), true, true, false, 2)
+                .update(Some(&matched_app), true, true, false, 2, None)
                 .map(|v| v.0),
             Some(true)
         );
