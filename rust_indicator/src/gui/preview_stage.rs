@@ -373,23 +373,24 @@ fn update_drag_session(
             let Some(ptr) = pointer else {
                 return (*target, (0.0, 0.0));
             };
+            let active_target = *target;
             let dx = ptr.0 - start.0;
             let dy = ptr.1 - start.1;
             if dx * dx + dy * dy < DRAG_THRESHOLD * DRAG_THRESHOLD {
-                return (*target, (0.0, 0.0));
+                return (active_target, (0.0, 0.0));
             }
             *session = DragSession::Active {
-                target: *target,
+                target: active_target,
                 last_pos: ptr,
                 acc_x: 0.0,
                 acc_y: 0.0,
             };
-            let scale = if *target == DragTarget::Popup {
+            let scale = if active_target == DragTarget::Popup {
                 1.0
             } else {
                 PREVIEW_SCALE
             };
-            (*target, (dx / scale, dy / scale))
+            (active_target, (dx / scale, dy / scale))
         }
         DragSession::Active {
             target,
