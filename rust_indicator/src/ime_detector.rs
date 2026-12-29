@@ -62,6 +62,7 @@ pub struct ImeDetector {
     last_fore: usize,
     last_focus: usize,
     last_ime_focus: usize,
+    last_gui_info: (bool, usize, usize, usize),
     last_langid: u16,
     last_good: Option<LangCode>,
     failures: u8,
@@ -86,6 +87,7 @@ impl ImeDetector {
             last_fore: 0,
             last_focus: 0,
             last_ime_focus: 0,
+            last_gui_info: (false, 0, 0, 0),
             last_langid: 0,
             last_good: None,
             failures: 0,
@@ -142,6 +144,7 @@ impl ImeDetector {
             ctx.fore.0 as usize,
             ctx.focus_hwnd.0 as usize,
             ctx.ime_focus_hwnd.0 as usize,
+            (ctx.gui_info_ok, ctx.raw_focus_hwnd.0 as usize, ctx.caret_hwnd.0 as usize, ctx.active_hwnd.0 as usize),
             ctx.langid,
         );
 
@@ -159,9 +162,11 @@ impl ImeDetector {
         let ime_hwnd = ctx.default_ime_wnd();
         let (open, conv) = read_ime_raw(ime_hwnd);
         let raw = (ime_hwnd.0 as usize, open, conv);
-        if self.log_next_readback.is_some() || self.last_raw != Some(raw) {
-            log::debug!("[ime_detector] 只读状态 前台=0x{:x} 焦点=0x{:x} ime_focus_hwnd=0x{:x} IME窗口=0x{:x} LANGID=0x{:04x} open={open:?} conversion={conv:?}（None=超时/错误；0 是有效值）", ctx.fore.0 as usize, ctx.focus_hwnd.0 as usize, ctx.ime_focus_hwnd.0 as usize, raw.0, ctx.langid);
+        let gui_info = (ctx.gui_info_ok, ctx.raw_focus_hwnd.0 as usize, ctx.caret_hwnd.0 as usize, ctx.active_hwnd.0 as usize);
+        if self.log_next_readback.is_some() || self.last_raw != Some(raw) || self.last_gui_info != gui_info {
+            log::debug!("[ime_detector] 只读状态 前台=0x{:x} 焦点=0x{:x} ime_focus_hwnd=0x{:x} gui_info_ok={} hwndFocus=0x{:x} hwndCaret=0x{:x} hwndActive=0x{:x} IME窗口=0x{:x} LANGID=0x{:04x} open={open:?} conversion={conv:?}（None=超时/错误；0 是有效值）", ctx.fore.0 as usize, ctx.focus_hwnd.0 as usize, ctx.ime_focus_hwnd.0 as usize, gui_info.0, gui_info.1, gui_info.2, gui_info.3, raw.0, ctx.langid);
             self.last_raw = Some(raw);
+            self.last_gui_info = gui_info;
         }
         let probed = state_from_raw(open, conv, ctx.primary_lang)
             .and_then(|state| self.resolve_state(state, base_code));
@@ -172,13 +177,14 @@ impl ImeDetector {
         self.finish_probe(probed)
     }
 
-    fn reset_on_context_change(&mut self, fore: usize, focus: usize, ime_focus: usize, langid: u16) {
-        if (self.last_fore, self.last_focus, self.last_ime_focus, self.last_langid)
-            != (fore, focus, ime_focus, langid)
+    fn reset_on_context_change(&mut self, fore: usize, focus: usize, ime_focus: usize, gui_info: (bool, usize, usize, usize), langid: u16) {
+        if (self.last_fore, self.last_focus, self.last_ime_focus, self.last_gui_info, self.last_langid)
+            != (fore, focus, ime_focus, gui_info, langid)
         {
             self.last_fore = fore;
             self.last_focus = focus;
             self.last_ime_focus = ime_focus;
+            self.last_gui_info = gui_info;
             self.last_langid = langid;
             self.last_good = None;
             self.failures = 0;
@@ -429,10 +435,10 @@ mod tests {
     #[test]
     fn context_change_cancels_pending_readback_and_cache() {
         let mut d = ImeDetector::new();
-        d.reset_on_context_change(1, 2, 3, 4);
+        d.reset_on_context_change(1, 2, 3, (true, 2, 0, 1), 4);
         d.finish_probe(Some(LangCode::ZH));
         d.log_next_readback(false);
-        d.reset_on_context_change(1, 3, 3, 4);
+        d.reset_on_context_change(1, 3, 3, (true, 2, 0, 1), 4);
         assert!(!d.is_pending_readback());
         assert_eq!(d.cached_lang(), None);
         assert_eq!(d.log_next_readback, None);
@@ -441,10 +447,10 @@ mod tests {
     #[test]
     fn ime_focus_change_cancels_pending_readback_and_cache() {
         let mut d = ImeDetector::new();
-        d.reset_on_context_change(1, 2, 3, 4);
+        d.reset_on_context_change(1, 2, 3, (true, 2, 0, 1), 4);
         d.finish_probe(Some(LangCode::ZH));
         d.log_next_readback(false);
-        d.reset_on_context_change(1, 2, 5, 4);
+        d.reset_on_context_change(1, 2, 5, (true, 2, 0, 1), 4);
         assert!(!d.is_pending_readback());
         assert_eq!(d.cached_lang(), None);
         assert_eq!(d.log_next_readback, None);
@@ -453,12 +459,12 @@ mod tests {
     #[test]
     fn cached_state_does_not_cross_focus() {
         let mut d = ImeDetector::new();
-        d.reset_on_context_change(1, 2, 3, 4);
+        d.reset_on_context_change(1, 2, 3, (true, 2, 0, 1), 4);
         d.finish_probe(Some(LangCode::ZH));
-        d.reset_on_context_change(1, 2, 3, 4);
+        d.reset_on_context_change(1, 2, 3, (true, 2, 0, 1), 4);
         assert_eq!(d.finish_probe(None), LangCode::ZH);
         assert!(d.is_known());
-        d.reset_on_context_change(1, 3, 3, 4);
+        d.reset_on_context_change(1, 3, 3, (true, 2, 0, 1), 4);
         d.finish_probe(None);
         assert!(!d.is_known());
         assert_eq!(d.last_good, None);

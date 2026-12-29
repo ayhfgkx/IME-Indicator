@@ -659,7 +659,7 @@ impl DetectorWorker {
 
 fn snapshots_match(expected: Option<&ForegroundSnapshot>, current: Option<&ForegroundSnapshot>) -> bool {
     match (expected, current) {
-        (Some(old), Some(now)) => old.fore == now.fore && old.focus_hwnd == now.focus_hwnd && old.ime_focus_hwnd == now.ime_focus_hwnd && old.langid == now.langid && old.tid == now.tid,
+        (Some(old), Some(now)) => old.fore == now.fore && old.focus_hwnd == now.focus_hwnd && old.gui_info_ok == now.gui_info_ok && old.raw_focus_hwnd == now.raw_focus_hwnd && old.caret_hwnd == now.caret_hwnd && old.active_hwnd == now.active_hwnd && old.ime_focus_hwnd == now.ime_focus_hwnd && old.langid == now.langid && old.tid == now.tid,
         _ => false,
     }
 }
@@ -838,7 +838,7 @@ mod popup_signature_tests {
     fn snapshot() -> ForegroundSnapshot {
         ForegroundSnapshot {
             fore: HWND(1usize as *mut _), tid: 2, exe: None, elevated: false,
-            focus_hwnd: HWND(3usize as *mut _), ime_focus_hwnd: HWND(3usize as *mut _),
+            focus_hwnd: HWND(3usize as *mut _), gui_info_ok: false, raw_focus_hwnd: HWND::default(), caret_hwnd: HWND::default(), active_hwnd: HWND::default(), ime_focus_hwnd: HWND(3usize as *mut _),
             langid: 4, primary_lang: 4,
         }
     }
@@ -895,7 +895,15 @@ mod popup_signature_tests {
         assert!(!snapshots_match(Some(&old), Some(&now)));
         now = old.clone(); now.focus_hwnd = HWND(6usize as *mut _);
         assert!(!snapshots_match(Some(&old), Some(&now)));
-        now = old.clone(); now.ime_focus_hwnd = HWND(7usize as *mut _);
+        now = old.clone(); now.caret_hwnd = HWND(7usize as *mut _);
+        assert!(!snapshots_match(Some(&old), Some(&now)));
+        now = old.clone(); now.gui_info_ok = true;
+        assert!(!snapshots_match(Some(&old), Some(&now)));
+        now = old.clone(); now.raw_focus_hwnd = HWND(8usize as *mut _);
+        assert!(!snapshots_match(Some(&old), Some(&now)));
+        now = old.clone(); now.active_hwnd = HWND(9usize as *mut _);
+        assert!(!snapshots_match(Some(&old), Some(&now)));
+        now = old.clone(); now.ime_focus_hwnd = HWND(8usize as *mut _);
         assert!(!snapshots_match(Some(&old), Some(&now)));
         now = old.clone(); now.langid += 1;
         assert!(!snapshots_match(Some(&old), Some(&now)));

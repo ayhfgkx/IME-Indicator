@@ -24,6 +24,10 @@ use crate::win_ctx::{send_message_timeout, ForegroundSnapshot};
 /// MSAA OBJID_CARET 常量
 const OBJID_CARET: u32 = 0xFFFFFFF8u32;
 
+fn msaa_caret_target(caret_hwnd: HWND, fore: HWND) -> HWND {
+    if caret_hwnd.0.is_null() { fore } else { caret_hwnd }
+}
+
 /// accState 状态位：不可见
 const STATE_SYSTEM_INVISIBLE: u32 = 0x8000;
 
@@ -332,7 +336,7 @@ impl CaretDetector {
         unsafe {
             let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
             let result = AccessibleObjectFromWindow(
-                snap.fore,
+                msaa_caret_target(snap.caret_hwnd, snap.fore),
                 OBJID_CARET,
                 &IAccessible::IID,
                 &mut raw,
@@ -742,8 +746,16 @@ fn element_is_readonly(el: &IUIAutomationElement, default_readonly: bool) -> boo
 
 #[cfg(test)]
 mod editable_focus_tests {
-    use super::{CaretProbe, DetectionSource};
+    use super::{msaa_caret_target, CaretProbe, DetectionSource};
     use windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn msaa_caret_target_prefers_system_caret_and_falls_back_to_foreground() {
+        let caret = HWND(1usize as *mut _);
+        let fore = HWND(2usize as *mut _);
+        assert_eq!(msaa_caret_target(caret, fore), caret);
+        assert_eq!(msaa_caret_target(HWND::default(), fore), fore);
+    }
 
     #[test]
     fn ordinary_window_focus_is_not_an_editable_focus() {

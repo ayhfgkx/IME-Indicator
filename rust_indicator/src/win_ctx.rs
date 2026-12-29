@@ -253,6 +253,14 @@ pub struct ForegroundSnapshot {
     pub elevated: bool,
     /// `GUITHREADINFO.hwndFocus`，为空时回退 `fore`（供光标探测与自动切换标识使用）
     pub focus_hwnd: HWND,
+    /// `GetGUIThreadInfo` 是否成功
+    pub gui_info_ok: bool,
+    /// 原始 `GUITHREADINFO.hwndFocus`
+    pub raw_focus_hwnd: HWND,
+    /// 原始 `GUITHREADINFO.hwndCaret`
+    pub caret_hwnd: HWND,
+    /// 原始 `GUITHREADINFO.hwndActive`
+    pub active_hwnd: HWND,
     /// IME 控制窗口查找目标：`hwndFocus -> hwndCaret -> hwndActive -> fore`
     pub ime_focus_hwnd: HWND,
     pub langid: u16,
@@ -285,7 +293,8 @@ impl ForegroundSnapshot {
                 cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
                 ..Default::default()
             };
-            let (focus_hwnd, ime_focus_hwnd) = if GetGUIThreadInfo(tid, &mut gui_info).is_ok() {
+            let gui_info_ok = GetGUIThreadInfo(tid, &mut gui_info).is_ok();
+            let (focus_hwnd, raw_focus_hwnd, caret_hwnd, active_hwnd, ime_focus_hwnd) = if gui_info_ok {
                 let focus = if !gui_info.hwndFocus.0.is_null() {
                     gui_info.hwndFocus
                 } else {
@@ -297,9 +306,9 @@ impl ForegroundSnapshot {
                     gui_info.hwndActive,
                     fore,
                 );
-                (focus, ime_focus)
+                (focus, gui_info.hwndFocus, gui_info.hwndCaret, gui_info.hwndActive, ime_focus)
             } else {
-                (fore, fore)
+                (fore, HWND::default(), HWND::default(), HWND::default(), fore)
             };
 
             let exe = cached_foreground_exe(fore, pid);
@@ -310,6 +319,10 @@ impl ForegroundSnapshot {
                 exe,
                 elevated,
                 focus_hwnd,
+                gui_info_ok,
+                raw_focus_hwnd,
+                caret_hwnd,
+                active_hwnd,
                 ime_focus_hwnd,
                 langid,
                 primary_lang: langid & 0x3FF,
