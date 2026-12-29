@@ -271,6 +271,7 @@ struct DetectorWorker {
     popup_editable_focus: Option<isize>,
     ime_detector: ImeDetector,
     set_activity_generation: Option<u64>,
+    ime_followup: Option<(Instant, isize, u32, u16, String, u64)>,
     switcher: AutoSwitcher,
     color: u32,
     current_lang: LangCode,
@@ -307,6 +308,7 @@ impl DetectorWorker {
             popup_editable_focus: None,
             ime_detector: ImeDetector::new(),
             set_activity_generation: None,
+            ime_followup: None,
             switcher: AutoSwitcher::new(),
             color: 0,
             current_lang: LangCode::EN,
@@ -331,6 +333,7 @@ impl DetectorWorker {
         }
         self.ime_detector.clear_set_readback();
         self.set_activity_generation = None;
+        self.ime_followup = None;
         let cfg = &self.watcher.cfg;
         self.caret_overlay
             .update_style(cfg.caret.size, cfg.caret.offset_x, cfg.caret.offset_y);
@@ -374,6 +377,51 @@ impl DetectorWorker {
             }
         }
 
+        let due_followup = match self.ime_followup.take() {
+            Some(pending) if Instant::now() >= pending.0 => Some(pending),
+            Some(pending) => {
+                self.ime_followup = Some(pending);
+                None
+            }
+            None => None,
+        };
+        let mut running_followup = false;
+        if let Some((_, fore, tid, langid, exe, generation)) = due_followup {
+            let fresh = snap.as_ref();
+            let identity_matches = fresh.is_some_and(|ctx| {
+                ctx.fore.0 as isize == fore
+                    && ctx.tid == tid
+                    && ctx.langid == langid
+                    && ctx.exe.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(&exe))
+            });
+            let rule_current = generation == self.watcher.last_gen
+                && config::generation() == generation
+                && cfg.autoswitch.method == SwitchMethod::ImeMessage
+                && self.shared.auto_switch.load(Ordering::SeqCst);
+            if identity_matches && rule_current {
+                let ctx = fresh.expect("identity_matches guarantees a snapshot");
+                if ime_switcher::supports_chinese_layout(ctx.primary_lang) {
+                    let matched = ctx.exe.as_deref().is_some_and(|name| cfg.autoswitch.allows(name));
+                    let target = cfg.autoswitch.default_is_zh() ^ matched;
+                    if self.switcher.begin_followup() {
+                        running_followup = true;
+                        debug!("[ime_switcher] 100ms 延迟第二次完整重解析：前台=0x{:x} tid={} LANGID=0x{:04x} 程序={}，重新解析规则并获取本次 IME HWND", ctx.fore.0 as usize, ctx.tid, ctx.langid, exe);
+                        if ime_switcher::apply_followup_message(ctx, target, generation, &self.shared.auto_switch, &self.monitor) {
+                            self.ime_detector.log_next_readback(target);
+                            self.set_activity_generation = Some(self.monitor.activity_generation());
+                            debug!("[ime_switcher] 延迟第二次完整重解析已送达，后续常规探测只读回读");
+                        } else {
+                            self.switcher.failed(ctx, self.monitor.activity_generation());
+                            debug!("[ime_switcher] 延迟第二次完整重解析失败，pending 已消费；仅保留活动代数守卫的一次普通失败重试");
+                        }
+                    }
+                } else {
+                    debug!("[ime_switcher] 延迟第二次重解析跳过：当前不是中文布局");
+                }
+            } else {
+                debug!("[ime_switcher] 延迟第二次重解析跳过：前台/tid/LANGID/程序、配置代数或自动切换状态已变化");
+            }
+        }
         let lang = self.ime_detector.detect(snap.as_ref());
         if let Some(mismatch) = self.ime_detector.take_set_readback_mismatch() {
             let set_generation = self.set_activity_generation.take();
@@ -403,30 +451,29 @@ impl DetectorWorker {
         self.color = resolve_color(cfg, display_lang);
         let exe = snap.as_ref().and_then(|s| s.exe.as_deref()).unwrap_or("");
         let auto = self.shared.auto_switch.load(Ordering::SeqCst);
-        // 按键翻转方式对应的发送动作；IME 消息方式为 None
         let key_toggle: Option<fn()> = match cfg.autoswitch.method {
             SwitchMethod::ImeMessage => None,
             SwitchMethod::SimulateShift => Some(ime_switcher::simulate_shift),
             SwitchMethod::CtrlSpace => Some(ime_switcher::simulate_ctrl_space),
         };
-        // 左键闸门只在按键翻转方式下有用，其余方式不解码 Raw Input 鼠标事件
-        self.monitor
-            .set_left_release_tracking(auto && key_toggle.is_some());
+        self.monitor.set_left_release_tracking(auto && key_toggle.is_some());
 
         // 确定性 IME 消息先于 UIA 下发；上方常规状态读取作为本轮 SET 前状态。
-        let mut decided_before_probe = false;
+        let mut decided_before_probe = running_followup;
         let decision_generation = self.monitor.activity_generation();
-        if key_toggle.is_none()
-            && let Some((target, ctx)) = self.switcher.update(
-                snap.as_ref(), auto,
-                snap.as_ref().and_then(|s| s.exe.as_deref()).is_some_and(|e| cfg.autoswitch.allows(e)),
-                cfg.autoswitch.default_is_zh(), autoswitch_signature(cfg), None,
-                decision_generation,
-            )
-        {
+        if cfg.autoswitch.method == SwitchMethod::ImeMessage && !running_followup && let Some((target, ctx)) = self.switcher.update(
+            snap.as_ref(), auto,
+            snap.as_ref().and_then(|s| s.exe.as_deref()).is_some_and(|e| cfg.autoswitch.allows(e)),
+            cfg.autoswitch.default_is_zh(), autoswitch_signature(cfg), None,
+            decision_generation,
+        ) {
             decided_before_probe = true;
             if snapshot_current(Some(ctx)) && ime_switcher::supports_chinese_layout(ctx.primary_lang) {
                 if ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch, &self.monitor, decision_generation) {
+                    if self.switcher.followup_available() {
+                        self.ime_followup = Some((Instant::now() + Duration::from_millis(100), ctx.fore.0 as isize, ctx.tid, ctx.langid, ctx.exe.clone().unwrap_or_default(), self.watcher.last_gen));
+                        debug!("[ime_switcher] 初次 IME 消息成功，排定100ms后一次完整重解析");
+                    }
                     self.ime_detector.log_next_readback(target);
                     self.set_activity_generation = Some(decision_generation);
                 } else {
@@ -515,7 +562,6 @@ impl DetectorWorker {
             } else if !ime_switcher::supports_chinese_layout(ctx.primary_lang) {
                 // 自动切换只处理中文布局下的中文/英文；英文布局保持英文，其他布局不改写。
             } else if let Some(toggle) = key_toggle {
-                // 方向在松手执行时按真实状态再判：按键是翻转，按住期间焦点/语言都可能再变
                 self.monitor.post_on_left_release(
                     ime_switcher::make_toggle_task(target, ctx, self.watcher.last_gen, self.shared.auto_switch.clone(), toggle),
                 );
@@ -525,6 +571,10 @@ impl DetectorWorker {
                 if ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch, &self.monitor, post_decision_generation) {
                     self.ime_detector.log_next_readback(target);
                     self.set_activity_generation = Some(post_decision_generation);
+                    if cfg.autoswitch.method == SwitchMethod::ImeMessage && !running_followup && self.switcher.followup_available() {
+                        self.ime_followup = Some((Instant::now() + Duration::from_millis(100), ctx.fore.0 as isize, ctx.tid, ctx.langid, ctx.exe.clone().unwrap_or_default(), self.watcher.last_gen));
+                        debug!("[ime_switcher] 初次 IME 消息成功，排定100ms后一次完整重解析");
+                    }
                 } else {
                     self.switcher.failed(ctx, post_decision_generation);
                 }
@@ -718,12 +768,22 @@ fn caret_probe_args<'a>(
         DetectionSource::UiaSelection,
         DetectionSource::UiaEmptyEdit,
     ];
+    const CHROME_FAST: [DetectionSource; 2] = [
+        DetectionSource::GuiInfo,
+        DetectionSource::MsaaCaret,
+    ];
 
     let exe = snap.and_then(|s| s.exe.as_deref()).unwrap_or("");
     let allowed = cfg.ime_comp.allows(exe);
     let explicit_alma_rule = cfg.caret_methods.keys().any(|key| key.eq_ignore_ascii_case("alma.exe"));
     let default = cfg.caret_methods.get("default").map(Vec::as_slice).unwrap_or(&[]);
-    let methods = if exe.eq_ignore_ascii_case("alma.exe")
+    let has_exe_override = cfg.caret_methods.keys().any(|key| key.eq_ignore_ascii_case(exe));
+    let methods = if exe.eq_ignore_ascii_case("chrome.exe")
+        && !has_exe_override
+        && default == &DEFAULT[..]
+    {
+        &CHROME_FAST
+    } else if exe.eq_ignore_ascii_case("alma.exe")
         && allowed
         && !explicit_alma_rule
         && default == &DEFAULT[..]
@@ -750,7 +810,7 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
             && monitor.is_idle(IDLE_THRESHOLD_MS)
         {
             let mut timeout = worker.caret_overlay.idle_wait_timeout_ms();
-            if let Some(deadline) = worker.popup_deadline {
+            for deadline in [worker.popup_deadline, worker.ime_followup.map(|pending| pending.0)].into_iter().flatten() {
                 let remaining = deadline.saturating_duration_since(Instant::now()).as_millis();
                 timeout = timeout.min(u32::try_from(remaining).unwrap_or(u32::MAX).max(1));
             }
@@ -763,11 +823,18 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
                 }
                 WaitOutcome::TimedOut => {
                     worker.caret_overlay.refresh_if_needed();
-                    if worker.popup_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    let now = Instant::now();
+                    let popup_due = worker.popup_deadline.is_some_and(|deadline| now >= deadline);
+                    let followup_due = worker.ime_followup.is_some_and(|pending| now >= pending.0);
+                    if popup_due {
                         worker.popup_deadline = None;
                         worker.popup_overlay.set_visible(false);
                     }
                     worker.popup_overlay.pump_messages();
+                    if popup_due || followup_due {
+                        worker.tick_state();
+                        next_state = Instant::now() + state_interval;
+                    }
                     continue;
                 }
             }
@@ -777,9 +844,13 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
         if now >= next_state {
             worker.tick_state();
             now = Instant::now();
-            next_state += state_interval;
-            if next_state <= now {
-                next_state = now + state_interval;
+            if worker.ime_followup.is_some_and(|pending| now >= pending.0) {
+                next_state = now;
+            } else {
+                next_state += state_interval;
+                if next_state <= now {
+                    next_state = now + state_interval;
+                }
             }
         }
         if now >= next_caret {
