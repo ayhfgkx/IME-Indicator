@@ -317,7 +317,7 @@ impl IndicatorOverlay {
         let old_font = unsafe { SelectObject(measure_dc, font) };
         let mut text_size = SIZE::default();
         let measured = unsafe {
-            GetTextExtentPoint32W(measure_dc, PCWSTR(wide.as_ptr()), text_len, &mut text_size).as_bool()
+            GetTextExtentPoint32W(measure_dc, &wide[..text_len as usize], &mut text_size).as_bool()
         };
         unsafe { SelectObject(measure_dc, old_font); let _ = DeleteObject(font); let _ = ReleaseDC(None, measure_dc); }
         if !measured { return; }
