@@ -255,7 +255,8 @@ pub fn make_toggle_task(
 #[cfg(test)]
 mod tests {
     use super::{
-        supports_chinese_layout, target_is_native, toggle_needed, AutoSwitcher,
+        retry_after_fresh_readback, supports_chinese_layout, target_is_native, toggle_needed,
+        AutoSwitcher,
     };
     use crate::ime_detector::LangCode;
     use crate::win_ctx::ForegroundSnapshot;
