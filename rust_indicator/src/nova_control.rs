@@ -6,9 +6,7 @@
 
 use windows::core::w;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowThreadProcessId, WM_COMMAND,
-};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, WM_COMMAND};
 
 use crate::win_ctx::{process_exe, send_message_timeout};
 
@@ -16,31 +14,24 @@ const TIMEOUT_MS: u32 = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NovaControlResult {
-    /// 上下文失效；若发送后失效，命令仍可能已生效。
-    Cancelled,
-    /// 找不到服务窗口或无法验证其进程名。
-    Unavailable,
+    /// 发送前任一上下文校验失败，sender 未调用。
+    CancelledBeforeSend,
+    /// 找不到服务窗口或无法验证其进程名；sender 未调用。
+    UnavailableBeforeSend,
     /// 消息已送达，但不能确认目标会话或输入模式。
     DeliveredUnconfirmed,
-    /// 发送超时或失败；超时后命令仍可能执行。
+    /// SendMessageTimeout 已返回，但调用后上下文 generation 已变化。
+    ContextChangedAfterSend,
+    /// 已尝试发送但无消息回执；超时后命令仍可能执行。
     TimedOutOrFailed,
 }
 
 /// 同步发送一次 Nova 模式命令，不保存调用方闭包或上下文。
-///
-/// `native=true` 请求中文，`false` 请求英文。`valid` 必须检查调用方的
-/// 前台焦点、输入法及用户操作等约束，在窗口查找后、发送前和发送后调用。
-/// 即使返回 `Cancelled` 或 `TimedOutOrFailed`，发送后的效果也可能未知。
-pub fn set_native(native: bool, session_id: u32, valid: impl Fn() -> bool) -> NovaControlResult {
-    apply(
-        native,
-        session_id,
-        valid,
-        find_server,
-        |hwnd, command, session| {
-            send_message_timeout(hwnd, WM_COMMAND, command, session as isize, TIMEOUT_MS)
-        },
-    )
+/// `valid` 在查找后、发送前和发送后调用；发送前失败保证 sender 未调用。
+pub fn set_native(native: bool, valid: impl Fn() -> bool) -> NovaControlResult {
+    apply(native, valid, find_server, |hwnd, command| {
+        send_message_timeout(hwnd, WM_COMMAND, command, 0, TIMEOUT_MS)
+    })
 }
 
 fn find_server() -> Option<HWND> {
@@ -58,26 +49,36 @@ fn find_server() -> Option<HWND> {
 
 fn apply<T>(
     native: bool,
-    session_id: u32,
     valid: impl Fn() -> bool,
     find: impl FnOnce() -> Option<T>,
-    send: impl FnOnce(T, usize, u32) -> Option<usize>,
+    send: impl FnOnce(T, usize) -> Option<usize>,
 ) -> NovaControlResult {
+    let command = if native { 40014 } else { 40013 };
+    log::debug!("[nova] stage=find target={} session=0 command={} lparam=0", if native { "zh" } else { "en" }, command);
     let server = find();
+    log::debug!("[nova] stage=find result=present:{}", server.is_some());
     if !valid() {
-        return NovaControlResult::Cancelled;
+        log::debug!("[nova] stage=precheck cancelled sender_called=false");
+        return NovaControlResult::CancelledBeforeSend;
     }
     let Some(server) = server else {
-        return NovaControlResult::Unavailable;
+        log::debug!("[nova] stage=precheck unavailable sender_called=false");
+        return NovaControlResult::UnavailableBeforeSend;
     };
+    log::debug!("[nova] stage=precheck context_current=true sender_called=false");
+    log::debug!("[nova] stage=pre-send checking server={server:?} command={command} wparam={command} lparam=0");
     if !valid() {
-        return NovaControlResult::Cancelled;
+        log::debug!("[nova] stage=pre-send cancelled sender_called=false");
+        return NovaControlResult::CancelledBeforeSend;
     }
-    let result = send(server, if native { 40014 } else { 40013 }, session_id);
-    if !valid() {
-        return NovaControlResult::Cancelled;
-    }
-    if result.is_some() {
+    log::debug!("[nova] stage=pre-send sender_called=true command={command} wparam={command} lparam=0");
+    let result = send(server, command);
+    log::debug!("[nova] stage=SendMessageTimeout result={result:?}");
+    let current = valid();
+    log::debug!("[nova] stage=postcheck context_current={current} send_returned={}", result.is_some());
+    if result.is_some() && !current {
+        NovaControlResult::ContextChangedAfterSend
+    } else if result.is_some() {
         NovaControlResult::DeliveredUnconfirmed
     } else {
         NovaControlResult::TimedOutOrFailed
@@ -90,48 +91,40 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn maps_modes_and_preserves_session_and_zero_result() {
+    fn maps_modes_with_zero_lparam_and_zero_lresult_is_success() {
         for (native, command) in [(true, 40014), (false, 40013)] {
-            let result = apply(native, 42, || true, || Some(()), |(), cmd, session| {
-                assert_eq!((cmd, session), (command, 42));
+            let result = apply(native, || true, || Some(()), |(), cmd| {
+                assert_eq!(cmd, command);
                 Some(0)
             });
             assert_eq!(result, DeliveredUnconfirmed);
         }
-        assert_eq!(apply(true, 0, || true, || Some(()), |(), _, session| {
-            assert_eq!(session, 0);
-            None
+        assert_eq!(apply(true, || true, || Some(()), |(), command| {
+            assert_eq!(command, 40014); None
         }), TimedOutOrFailed);
     }
 
     #[test]
-    fn sends_only_with_server_and_valid_context() {
-        let calls = Cell::new(0);
+    fn pre_send_cancellation_never_calls_sender() {
+        let checks = Cell::new(0);
         let sent = Cell::new(false);
-        for invalid_at in [1, 2, 3] {
-            calls.set(0);
-            sent.set(false);
-            let result = apply(
-                true,
-                0,
-                || {
-                    calls.set(calls.get() + 1);
-                    calls.get() != invalid_at
-                },
-                || Some(()),
-                |(), _, _| {
-                    sent.set(true);
-                    Some(0)
-                },
-            );
-            assert_eq!(result, Cancelled);
-            assert_eq!(sent.get(), invalid_at == 3);
-        }
-        assert_eq!(apply(true, 0, || true, || None::<()>, |(), _, _| {
-            panic!("unavailable server must not receive a command")
-        }), Unavailable);
-        assert_eq!(apply(true, 0, || false, || None::<()>, |(), _, _| {
-            panic!("cancelled request must not send")
-        }), Cancelled);
+        let result = apply(true, || { checks.set(checks.get() + 1); checks.get() == 1 },
+            || Some(()), |(), _| { sent.set(true); Some(1) });
+        assert_eq!(result, CancelledBeforeSend);
+        assert!(!sent.get());
+    }
+
+    #[test]
+    fn classifies_post_send_context_change() {
+        let checks = Cell::new(0);
+        let result = apply(false, || { checks.set(checks.get() + 1); checks.get() < 3 },
+            || Some(()), |(), command| { assert_eq!(command, 40013); Some(1) });
+        assert_eq!(result, ContextChangedAfterSend);
+    }
+
+    #[test]
+    fn unavailable_and_timeout_are_distinct() {
+        assert_eq!(apply(true, || true, || None::<()>, |(), _| panic!()), UnavailableBeforeSend);
+        assert_eq!(apply(true, || true, || Some(()), |(), _| None), TimedOutOrFailed);
     }
 }

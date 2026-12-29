@@ -70,7 +70,9 @@ impl AsyncCaret {
                     slots.in_flight = true;
                     slots.request.take().unwrap()
                 };
-                if previous_key.as_ref() != Some(&request.key) {
+                if previous_key.as_ref() != Some(&request.key)
+                    || request.key.exe.as_deref().is_some_and(|exe| exe.eq_ignore_ascii_case("chrome.exe"))
+                {
                     detector.clear_hold();
                     previous_key = Some(request.key.clone());
                 }
@@ -83,12 +85,28 @@ impl AsyncCaret {
                     let probe = detector.probe(snap.as_ref(), &request.methods, request.ime_comp_allowed);
                     let numeric = NumericProbe { pos: probe.pos, source: probe.source, readonly_doc: probe.readonly_doc,
                         held: probe.held, focus: probe.focus_hwnd.map(|h| h.0 as usize) };
-                    Some(ResultItem { request, completed: Instant::now(), probe: numeric })
+                    let completed = Instant::now();
+                    let after = ForegroundSnapshot::capture();
+                    let current = focus.load(Ordering::Acquire) == request.key.focus_generation
+                        && crate::config::generation() == request.key.config_generation
+                        && after.as_ref().map(|s| SnapshotKey::new(s, request.key.focus_generation, request.key.config_generation)).as_ref() == Some(&request.key);
+                    current.then_some(ResultItem { request, completed, probe: numeric })
                 };
                 let mut slots = worker.slots.lock().unwrap_or_else(|e| e.into_inner());
                 slots.in_flight = false;
                 if slots.shutdown { break; }
-                if let Some(result) = result {
+                let slot_focus = focus.load(Ordering::Acquire);
+                let slot_config = crate::config::generation();
+                let slot_snapshot = ForegroundSnapshot::capture().map(|s| {
+                    SnapshotKey::new(&s, slot_focus, slot_config)
+                });
+                if let Some(result) = result.filter(|r| {
+                    slot_focus == r.request.key.focus_generation
+                        && slot_config == r.request.key.config_generation
+                        && slot_snapshot.as_ref() == Some(&r.request.key)
+                        && focus.load(Ordering::Acquire) == r.request.key.focus_generation
+                        && crate::config::generation() == r.request.key.config_generation
+                }) {
                     if crate::logger::caret_profile_enabled() {
                         log::debug!("[caret-profile] id={} request→ready={}us source={} hit={}",
                             result.request.id, result.completed.duration_since(result.request.requested).as_micros(),
@@ -170,6 +188,14 @@ mod tests {
         assert_eq!(worker.poll().unwrap().request.id, 1);
         assert!(worker.submit(request(4)));
     }
+    #[test]
+    fn completed_worker_result_is_discarded_after_focus_generation_changes() {
+        let result = result(1);
+        let mut current = key();
+        current.focus_generation += 1;
+        assert!(!result.valid(&current, Instant::now(), Duration::from_millis(500)));
+    }
+
     #[test]
     fn exact_key_focus_config_and_ttl_validation() {
         let result = result(1);

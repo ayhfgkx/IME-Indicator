@@ -88,6 +88,7 @@ struct WakeState {
     activity_generation: AtomicU64,
     focus_generation: Arc<AtomicU64>,
     detector_event: SyncEvent,
+    focus_event: SyncEvent,
     shutdown_requested: AtomicBool,
     left_release: Mutex<LeftReleaseGate>,
     /// 是否解析 Raw Input 维护左键闸门；仅按键翻转方式（Shift / Ctrl+空格）需要，其余时候跳过 GetRawInputData
@@ -102,6 +103,7 @@ impl WakeState {
             activity_generation: AtomicU64::new(0),
             focus_generation: Arc::new(AtomicU64::new(0)),
             detector_event: SyncEvent::new_auto_reset(),
+            focus_event: SyncEvent::new_auto_reset(),
             shutdown_requested: AtomicBool::new(false),
             left_release: Mutex::new(LeftReleaseGate::default()),
             track_left_release: AtomicBool::new(false),
@@ -164,6 +166,14 @@ impl WakeState {
         let now = unsafe { GetTickCount64() };
         let last = self.last_activity_ms.load(Ordering::Acquire);
         now.saturating_sub(last) >= threshold_ms
+    }
+
+    fn notify_focus(&self) {
+        self.focus_generation.fetch_add(1, Ordering::AcqRel);
+        if !self.focus_event.0.is_invalid() {
+            unsafe { let _ = SetEvent(self.focus_event.0); }
+        }
+        self.notify_activity();
     }
 
     /// 活动通知：更新时间戳；检测线程仅在休眠态才置事件。
@@ -288,6 +298,23 @@ impl ActivityMonitor {
         self.wake.focus_generation.clone()
     }
 
+    /// 有限等待焦点事件；键鼠移动不会触发此事件。
+    pub fn wait_focus(&self, timeout_ms: u32) -> WaitOutcome {
+        if self.wake.shutdown_requested.load(Ordering::Acquire) { return WaitOutcome::Shutdown; }
+        if self.wake.focus_event.0.is_invalid() {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+            return WaitOutcome::TimedOut;
+        }
+        match unsafe { WaitForSingleObject(self.wake.focus_event.0, timeout_ms) } {
+            WAIT_OBJECT_0 => WaitOutcome::Woken,
+            WAIT_TIMEOUT => WaitOutcome::TimedOut,
+            _ => {
+                std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+                WaitOutcome::TimedOut
+            }
+        }
+    }
+
     /// 检测线程进入休眠等待
     pub fn wait_detector(&self, threshold_ms: u64, timeout_ms: u32) -> WaitOutcome {
         self.wake.wait_for(
@@ -315,6 +342,9 @@ impl ActivityMonitor {
         unsafe {
             if !self.wake.detector_event.0.is_invalid() {
                 let _ = SetEvent(self.wake.detector_event.0);
+            }
+            if !self.wake.focus_event.0.is_invalid() {
+                let _ = SetEvent(self.wake.focus_event.0);
             }
         }
 
@@ -540,8 +570,7 @@ extern "system" fn win_event_proc(
 ) {
     LOCAL_WAKE.with(|cell| {
         if let Some(ref wake) = *cell.borrow() {
-            wake.focus_generation.fetch_add(1, Ordering::AcqRel);
-            wake.notify_activity();
+            wake.notify_focus();
         }
     });
 }
@@ -557,8 +586,10 @@ mod tests {
         LOCAL_WAKE.with(|cell| *cell.borrow_mut() = Some(wake.clone()));
         wake.notify_activity();
         assert_eq!(wake.focus_generation.load(Ordering::Acquire), 0);
+        assert_eq!(unsafe { WaitForSingleObject(wake.focus_event.0, 0) }, WAIT_TIMEOUT);
         win_event_proc(HWINEVENTHOOK::default(), EVENT_OBJECT_FOCUS, HWND::default(), 0, 0, 0, 0);
         assert_eq!(wake.focus_generation.load(Ordering::Acquire), 1);
+        assert_eq!(unsafe { WaitForSingleObject(wake.focus_event.0, 0) }, WAIT_OBJECT_0);
         win_event_proc(HWINEVENTHOOK::default(), EVENT_SYSTEM_FOREGROUND, HWND::default(), 0, 0, 0, 0);
         assert_eq!(wake.focus_generation.load(Ordering::Acquire), 2);
         LOCAL_WAKE.with(|cell| *cell.borrow_mut() = None);

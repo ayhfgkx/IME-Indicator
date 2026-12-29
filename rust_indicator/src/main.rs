@@ -43,7 +43,7 @@ use async_caret::{AsyncCaret, Request, ResultItem, SnapshotKey};
 use caret_detector::{CaretPos, DetectionSource};
 use config::SwitchMethod;
 use idle_wake::{ActivityMonitor, WaitOutcome};
-use ime_detector::{ImeDetector, LangCode};
+use ime_detector::{ImeDetector, LangCode, RawImeObservation};
 use ime_switcher::{AutoSwitcher, SwitchOutcome};
 use overlay::{GdiplusGuard, IndicatorOverlay};
 use tray::{TrayActions, TrayManager};
@@ -261,6 +261,18 @@ impl ConfigWatcher {
 }
 
 /// 检测线程状态容器：协调前台快照、语言探测、自动切换与文本 caret 悬浮窗
+struct PendingNovaRequest {
+    target: bool,
+    snapshot: ForegroundSnapshot,
+    config_generation: u64,
+    focus_generation: u64,
+    activity_generation: u64,
+    keyboard_layout: usize,
+    /// Best-effort cue to avoid overriding a visible manual mode change; never treated as Nova truth.
+    raw_before: Option<RawImeObservation>,
+    due: Instant,
+}
+
 struct DetectorWorker {
     shared: Arc<SharedState>,
     monitor: Arc<ActivityMonitor>,
@@ -285,6 +297,7 @@ struct DetectorWorker {
     current_lang: LangCode,
     fresh_caret_pos: Option<CaretPos>,
     caret_focus_generation: u64,
+    pending_nova: Option<PendingNovaRequest>,
     last_log: (DetectionSource, Option<(i32, i32)>, bool, LangCode, String),
 }
 
@@ -328,6 +341,7 @@ impl DetectorWorker {
             current_lang: LangCode::EN,
             fresh_caret_pos: None,
             caret_focus_generation: 0,
+            pending_nova: None,
             last_log: (
                 DetectionSource::None,
                 None,
@@ -375,6 +389,51 @@ impl DetectorWorker {
         let cfg = &self.watcher.cfg;
         let focus_generation = self.monitor.focus_generation();
         let snap = ForegroundSnapshot::capture();
+        if focus_generation != self.caret_focus_generation {
+            self.fresh_caret_pos = None;
+            self.caret_result = None;
+            self.popup_signature = None;
+            self.popup_deadline = None;
+            self.popup_editable_focus = None;
+            self.caret_overlay.set_visible(false);
+            self.popup_overlay.set_visible(false);
+        }
+        let decision_generation = self.monitor.activity_generation();
+        let auto = self.shared.auto_switch.load(Ordering::SeqCst);
+        let lang = self.ime_detector.detect(snap.as_ref());
+        if self.ime_state_unconfirmed && self.ime_detector.is_fresh() {
+            self.ime_state_unconfirmed = false;
+        }
+        let raw = self.ime_detector.raw_observation();
+        let mut due_nova_outcome = None;
+        let pending_nova_processed = self.pending_nova.is_some();
+        if let Some(pending) = self.pending_nova.take() {
+            let ime_window_changed = wm_ime_window_changed(pending.raw_before, raw);
+            let mode_changed = wm_mode_changed(pending.raw_before, raw);
+            let activity_changed = pending.activity_generation != decision_generation;
+            let activity_changed_without_readback = activity_changed
+                && (!raw_observation_fresh(pending.raw_before) || !raw_observation_fresh(raw));
+            let manual_change_observed = pending_manual_change_observed(pending.raw_before, raw, activity_changed);
+            if cfg.autoswitch.method != SwitchMethod::ImeMessage || !auto
+                || pending.focus_generation != focus_generation
+                || pending.config_generation != self.watcher.last_gen
+                || ime_switcher::current_keyboard_layout(pending.snapshot.tid) != pending.keyboard_layout
+                || !snapshots_match(Some(&pending.snapshot), snap.as_ref())
+                || manual_change_observed
+            {
+                let reason = if ime_window_changed { "ime-window-changed-during-delay" }
+                    else if activity_changed && mode_changed { "manual-wm-mode-change-during-delay" }
+                    else if activity_changed_without_readback { "activity-without-fresh-wm-readback" }
+                    else { "context-changed" };
+                debug!("[ime_switcher] Nova initial request cancelled outcome=CancelledBeforeSend sender_called=false reason={reason}");
+            } else if Instant::now() >= pending.due {
+                due_nova_outcome = Some(ime_switcher::apply_ime_message(&pending.snapshot, pending.target,
+                    pending.config_generation, &self.shared.auto_switch, &self.monitor,
+                    pending.focus_generation, pending.keyboard_layout));
+            } else {
+                self.pending_nova = Some(pending);
+            }
+        }
         let elevated = snap.as_ref().is_some_and(|s| s.elevated);
         let elevated_changed = self
             .shared
@@ -389,12 +448,7 @@ impl DetectorWorker {
             }
         }
 
-        let lang = self.ime_detector.detect(snap.as_ref());
         // A fresh WM sample may drive the best-effort label, but diagnostics still mark it as a mirror.
-        if self.ime_state_unconfirmed && self.ime_detector.is_fresh() {
-            self.ime_state_unconfirmed = false;
-        }
-        let raw = self.ime_detector.raw_observation();
         let diagnostic_key = snap.as_ref().map(|ctx| {
             SnapshotKey::new(ctx, focus_generation, self.watcher.last_gen)
         });
@@ -430,8 +484,13 @@ impl DetectorWorker {
         } else {
             resolve_color(cfg, display_lang)
         };
+        if let Some(outcome) = due_nova_outcome {
+            self.ime_state_unconfirmed = true;
+            self.color = if caps { resolve_color(cfg, display_lang) } else { 0xFF808080 };
+            self.ime_detail = format!("Nova结果未确认/仅WM mirror：{}；Nova ascii_mode 无外部权威回读", switch_outcome_detail(outcome));
+            debug!("[ime_switcher] Nova initial request completed outcome={outcome:?}; no retry/fallback");
+        }
         let exe = snap.as_ref().and_then(|s| s.exe.as_deref()).unwrap_or("");
-        let auto = self.shared.auto_switch.load(Ordering::SeqCst);
         let key_toggle: Option<fn()> = match cfg.autoswitch.method {
             SwitchMethod::ImeMessage => None,
             SwitchMethod::SimulateShift => Some(ime_switcher::simulate_shift),
@@ -439,35 +498,32 @@ impl DetectorWorker {
         };
         self.monitor.set_left_release_tracking(auto && key_toggle.is_some());
 
-        // 确定性 IME 消息先于 UIA 下发；上方常规状态读取作为本轮 SET 前状态。
-        let mut decided_before_probe = false;
-        let decision_generation = self.monitor.activity_generation();
-        if cfg.autoswitch.method == SwitchMethod::ImeMessage && let Some((target, ctx)) = self.switcher.update(
-            snap.as_ref(), auto,
-            snap.as_ref().and_then(|s| s.exe.as_deref()).is_some_and(|e| cfg.autoswitch.allows(e)),
-            cfg.autoswitch.default_is_zh(), autoswitch_signature(cfg), None,
-            decision_generation,
-        ) {
-            decided_before_probe = true;
-            if snapshot_current(Some(ctx)) {
-                let outcome = ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch, &self.monitor, decision_generation);
-                self.ime_state_unconfirmed = true;
-                self.color = if caps { resolve_color(cfg, display_lang) } else { 0xFF808080 };
-                self.ime_detail = format!("Nova结果未确认/仅WM mirror：{}；Nova ascii_mode 无外部权威回读", switch_outcome_detail(outcome));
-                debug!("[ime_switcher] Nova WM mirror 未确认；不记录 readback target、不重试或 fallback，Caps Lock A 保留");
-            } else {
-                self.switcher.failed(ctx, decision_generation);
+        let mut decided_before_probe = pending_nova_processed;
+        if cfg.autoswitch.method == SwitchMethod::ImeMessage {
+            if let Some((target, ctx)) = self.switcher.update(
+                snap.as_ref(), auto,
+                snap.as_ref().and_then(|s| s.exe.as_deref()).is_some_and(|e| cfg.autoswitch.allows(e)),
+                cfg.autoswitch.default_is_zh(), autoswitch_signature(cfg), focus_generation, None,
+                decision_generation,
+            ) {
+                decided_before_probe = true;
+                if let Some(ctx) = snap.as_ref().filter(|ctx| snapshots_match(Some(ctx), snap.as_ref())) {
+                    self.pending_nova = Some(PendingNovaRequest { target, snapshot: ctx.clone(),
+                        config_generation: self.watcher.last_gen, focus_generation,
+                        activity_generation: decision_generation,
+                        keyboard_layout: ime_switcher::current_keyboard_layout(ctx.tid),
+                        raw_before: raw,
+                        due: Instant::now() + Duration::from_millis(80) });
+                    self.ime_state_unconfirmed = true;
+                    self.color = if caps { resolve_color(cfg, display_lang) } else { 0xFF808080 };
+                    self.ime_detail = "Nova命令等待焦点稳定；ascii_mode 无外部权威回读".into();
+                    debug!("[ime_switcher] Nova initial request scheduled delay_ms=80 target={}", if target { "zh" } else { "en" });
+                } else {
+                    self.switcher.failed(ctx, decision_generation);
+                }
             }
         }
 
-        if focus_generation != self.caret_focus_generation {
-            self.caret_result = None;
-            self.popup_signature = None;
-            self.popup_deadline = None;
-            self.popup_editable_focus = None;
-            self.caret_overlay.set_visible(false);
-            self.popup_overlay.set_visible(false);
-        }
         let key = snap.as_ref().map(|s| SnapshotKey::new(s, focus_generation, self.watcher.last_gen));
         if let Some(result) = self.caret_detector.poll() {
             if result.request.id > self.caret_applied_id
@@ -545,6 +601,7 @@ impl DetectorWorker {
                 app_matches,
                 cfg.autoswitch.default_is_zh(),
                 autoswitch_signature(cfg),
+                focus_generation,
                 probe.as_ref().and_then(|p| p.editable_focus()).map(|h| HWND(h as *mut _)),
                 post_decision_generation,
             )
@@ -559,13 +616,16 @@ impl DetectorWorker {
                     ime_switcher::make_toggle_task(target, ctx, self.watcher.last_gen, self.shared.auto_switch.clone(), toggle),
                 );
             } else {
-                let current = self.ime_detector.is_fresh().then_some(lang);
-                debug!("[ime_switcher] 前台=0x{:x} 焦点=0x{:x} 程序={:?} LANGID=0x{:04x} 本拍检测={current:?} 请求目标={}", ctx.fore.0 as usize, ctx.focus_hwnd.0 as usize, ctx.exe, ctx.langid, if target { "zh" } else { "en" });
-                let outcome = ime_switcher::apply_ime_message(ctx, target, self.watcher.last_gen, &self.shared.auto_switch, &self.monitor, post_decision_generation);
+                self.pending_nova = Some(PendingNovaRequest { target, snapshot: ctx.clone(),
+                    config_generation: self.watcher.last_gen, focus_generation,
+                    activity_generation: post_decision_generation,
+                    keyboard_layout: ime_switcher::current_keyboard_layout(ctx.tid),
+                    raw_before: raw,
+                    due: Instant::now() + Duration::from_millis(80) });
                 self.ime_state_unconfirmed = true;
                 self.color = if caps { resolve_color(cfg, display_lang) } else { 0xFF808080 };
-                self.ime_detail = format!("Nova结果未确认/仅WM mirror：{}；Nova ascii_mode 无外部权威回读", switch_outcome_detail(outcome));
-                debug!("[ime_switcher] Nova WM mirror 未确认；不记录 readback target、不重试或 fallback，Caps Lock A 保留");
+                self.ime_detail = "Nova命令等待焦点稳定；ascii_mode 无外部权威回读".into();
+                debug!("[ime_switcher] Nova initial request scheduled delay_ms=80 target={}", if target { "zh" } else { "en" });
             }
         }
 
@@ -693,7 +753,12 @@ impl DetectorWorker {
 
 fn snapshots_match(expected: Option<&ForegroundSnapshot>, current: Option<&ForegroundSnapshot>) -> bool {
     match (expected, current) {
-        (Some(old), Some(now)) => old.fore == now.fore && old.focus_hwnd == now.focus_hwnd && old.gui_info_ok == now.gui_info_ok && old.raw_focus_hwnd == now.raw_focus_hwnd && old.caret_hwnd == now.caret_hwnd && old.active_hwnd == now.active_hwnd && old.ime_focus_hwnd == now.ime_focus_hwnd && old.langid == now.langid && old.tid == now.tid,
+        (Some(old), Some(now)) => old.fore == now.fore && old.focus_hwnd == now.focus_hwnd
+            && old.gui_info_ok == now.gui_info_ok && old.raw_focus_hwnd == now.raw_focus_hwnd
+            && old.caret_hwnd == now.caret_hwnd && old.active_hwnd == now.active_hwnd
+            && old.ime_focus_hwnd == now.ime_focus_hwnd && old.langid == now.langid
+            && old.primary_lang == now.primary_lang && old.tid == now.tid
+            && old.exe == now.exe && old.elevated == now.elevated,
         _ => false,
     }
 }
@@ -704,6 +769,34 @@ fn snapshot_current(expected: Option<&ForegroundSnapshot>) -> bool {
 
 fn should_cache_caret_position(caret_enabled: bool, popup_enabled: bool) -> bool {
     caret_enabled || popup_enabled
+}
+
+fn raw_observation_fresh(sample: Option<RawImeObservation>) -> bool {
+    sample.is_some_and(|value| value.open.is_some() && value.conv.is_some())
+}
+
+fn wm_ime_window_changed(before: Option<RawImeObservation>, after: Option<RawImeObservation>) -> bool {
+    matches!((before, after), (Some(before), Some(after)) if before.ime_hwnd != after.ime_hwnd)
+}
+
+fn wm_mode_changed(before: Option<RawImeObservation>, after: Option<RawImeObservation>) -> bool {
+    matches!((before, after), (Some(before), Some(after))
+        if before.ime_hwnd == after.ime_hwnd
+            && before.open.is_some() && before.conv.is_some()
+            && after.open.is_some() && after.conv.is_some()
+            && (before.open != after.open || before.conv != after.conv))
+}
+
+fn pending_manual_change_observed(
+    before: Option<RawImeObservation>,
+    after: Option<RawImeObservation>,
+    activity_changed: bool,
+) -> bool {
+    wm_ime_window_changed(before, after)
+        || (activity_changed
+            && (wm_mode_changed(before, after)
+                || !raw_observation_fresh(before)
+                || !raw_observation_fresh(after)))
 }
 
 fn switch_outcome_detail(outcome: SwitchOutcome) -> &'static str {
@@ -763,16 +856,23 @@ fn caret_probe_args<'a>(
         DetectionSource::UiaSelection,
         DetectionSource::UiaEmptyEdit,
     ];
+    const CHROME_FAST: [DetectionSource; 2] = [
+        DetectionSource::GuiInfo,
+        DetectionSource::MsaaCaret,
+    ];
     let exe = snap.and_then(|s| s.exe.as_deref()).unwrap_or("");
     let allowed = cfg.ime_comp.allows(exe);
     let explicit_alma_rule = cfg.caret_methods.keys().any(|key| key.eq_ignore_ascii_case("alma.exe"));
     let default = cfg.caret_methods.get("default").map(Vec::as_slice).unwrap_or(&[]);
+    let explicit_exe_rule = cfg.caret_methods.keys().any(|key| key.eq_ignore_ascii_case(exe));
     let methods = if exe.eq_ignore_ascii_case("alma.exe")
-        && allowed
-        && !explicit_alma_rule
-        && default == &DEFAULT[..]
+        && allowed && !explicit_alma_rule && default == &DEFAULT[..]
     {
         &ALMA_FAST
+    } else if exe.eq_ignore_ascii_case("chrome.exe")
+        && !explicit_exe_rule && default == &DEFAULT[..]
+    {
+        &CHROME_FAST
     } else {
         cfg.caret_methods_for(exe)
     };
@@ -794,6 +894,7 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
             && !worker.watcher.cfg.caret.enable
             && !worker.watcher.cfg.text_popup.enable
             && !shared.auto_switch.load(Ordering::SeqCst)
+            && worker.pending_nova.is_none()
             && monitor.is_idle(IDLE_THRESHOLD_MS)
         {
             let mut timeout = worker.caret_overlay.idle_wait_timeout_ms().min(80);
@@ -827,7 +928,8 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
         }
 
         let mut now = Instant::now();
-        if now >= next_state {
+        let nova_due = worker.pending_nova.as_ref().is_some_and(|pending| now >= pending.due);
+        if now >= next_state || nova_due {
             worker.tick_state();
             now = Instant::now();
             next_state += state_interval;
@@ -843,9 +945,15 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
                 next_caret = now + caret_track_interval;
             }
         }
-        let next_wake = next_state.min(next_caret).min(now + Duration::from_millis(80));
+        let mut next_wake = next_state.min(next_caret).min(now + Duration::from_millis(80));
+        if let Some(pending) = &worker.pending_nova { next_wake = next_wake.min(pending.due); }
         if next_wake > now {
-            thread::sleep(next_wake - now);
+            let timeout = u32::try_from(next_wake.duration_since(now).as_millis()).unwrap_or(u32::MAX).max(1);
+            if monitor.wait_focus(timeout) == WaitOutcome::Woken {
+                let woke = Instant::now();
+                next_state = woke;
+                next_caret = woke;
+            }
         }
     }
 }
@@ -884,8 +992,8 @@ fn set_dpi_awareness() {
 
 #[cfg(test)]
 mod popup_signature_tests {
-    use super::{popup_focus_entered, popup_label, popup_signature_changed, popup_state_known, should_cache_caret_position, snapshots_match};
-    use crate::ime_detector::LangCode;
+    use super::{pending_manual_change_observed, popup_focus_entered, popup_label, popup_signature_changed, popup_state_known, should_cache_caret_position, snapshots_match, wm_ime_window_changed, wm_mode_changed};
+    use crate::ime_detector::{LangCode, RawImeObservation};
     use crate::win_ctx::ForegroundSnapshot;
     use windows::Win32::Foundation::HWND;
 
@@ -946,11 +1054,17 @@ mod popup_signature_tests {
         let mut cfg = crate::config::Config::default();
         let snap = ForegroundSnapshot { exe: Some("chrome.exe".into()), ..snapshot() };
         let (methods, _) = super::caret_probe_args(&cfg, Some(&snap));
-        assert_eq!(methods, cfg.caret_methods_for("chrome.exe"));
-        assert!(methods.contains(&UiaSelection));
+        assert_eq!(methods[0], GuiInfo);
+        assert_eq!(methods[1], MsaaCaret);
+        assert_eq!(methods, &[GuiInfo, MsaaCaret]);
+        assert!(!methods.contains(&UiaSelection));
         cfg.caret_methods.insert("chrome.exe".into(), vec![MsaaCaret, GuiInfo]);
         let (methods, _) = super::caret_probe_args(&cfg, Some(&snap));
         assert_eq!(methods, &[MsaaCaret, GuiInfo]);
+        cfg.caret_methods.remove("chrome.exe");
+        cfg.caret_methods.insert("default".into(), vec![UiaSelection, GuiInfo]);
+        let (methods, _) = super::caret_probe_args(&cfg, Some(&snap));
+        assert_eq!(methods, &[UiaSelection, GuiInfo]);
     }
 
     #[test]
@@ -994,6 +1108,27 @@ mod popup_signature_tests {
         assert!(popup_state_known(true, false, false, false));
         assert!(popup_state_known(false, false, true, false));
         assert!(popup_state_known(false, true, false, true));
+    }
+
+    #[test]
+    fn fresh_wm_change_cancels_pending_nova_write() {
+        let before = RawImeObservation { ime_hwnd: HWND(20usize as *mut _), open: Some(1), conv: Some(0) };
+        assert!(!wm_mode_changed(Some(before), Some(before)));
+        assert!(wm_mode_changed(Some(before), Some(RawImeObservation { conv: Some(1), ..before })));
+        assert!(wm_ime_window_changed(Some(before), Some(RawImeObservation { ime_hwnd: HWND(21usize as *mut _), ..before })));
+        assert!(!wm_mode_changed(Some(before), Some(RawImeObservation { open: None, conv: None, ..before })));
+        assert!(!wm_ime_window_changed(Some(before), None));
+    }
+
+    #[test]
+    fn pending_nova_ignores_typing_but_respects_observed_manual_change() {
+        let before = RawImeObservation { ime_hwnd: HWND(20usize as *mut _), open: Some(1), conv: Some(0) };
+        let changed = RawImeObservation { conv: Some(1), ..before };
+        assert!(!pending_manual_change_observed(Some(before), Some(before), true));
+        assert!(pending_manual_change_observed(Some(before), Some(changed), true));
+        assert!(!pending_manual_change_observed(Some(before), Some(changed), false));
+        assert!(pending_manual_change_observed(Some(before), None, true));
+        assert!(!pending_manual_change_observed(Some(before), None, false));
     }
 
     #[test]
