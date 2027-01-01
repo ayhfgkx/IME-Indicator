@@ -148,13 +148,24 @@ pub fn make_toggle_task(
     enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     toggle: fn(),
 ) -> Box<dyn FnOnce() + Send> {
-    let expected = expected.clone();
+    let expected_fore = expected.fore.0 as isize;
+    let expected_tid = expected.tid;
+    let expected_exe = expected.exe.clone();
+    let expected_langid = expected.langid;
+    let expected_primary_lang = expected.primary_lang;
+    let expected_elevated = expected.elevated;
     let expected_hkl = current_keyboard_layout(expected.tid);
     Box::new(move || {
         let Some(snap) = ForegroundSnapshot::capture() else { return; };
         // Switch rules are per app/window: after mouse release, probe the live child control in that same top-level.
+        // Capture scalar identity fields so this delayed task remains Send (HWND contains a raw pointer).
         let valid = |s: &ForegroundSnapshot| expected_hkl != 0
-            && same_foreground_context(&expected, s)
+            && s.fore.0 as isize == expected_fore
+            && s.tid == expected_tid
+            && s.exe == expected_exe
+            && s.langid == expected_langid
+            && s.primary_lang == expected_primary_lang
+            && s.elevated == expected_elevated
             && current_keyboard_layout(s.tid) == expected_hkl
             && crate::config::generation() == generation
             && enabled.load(std::sync::atomic::Ordering::SeqCst);
