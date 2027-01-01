@@ -11,7 +11,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_CONTROL, VK_SHIFT, VK_SPACE,
 };
-use crate::idle_wake::ActivityMonitor;
 use crate::ime_detector::LangCode;
 use crate::win_ctx::ForegroundSnapshot;
 
@@ -19,25 +18,28 @@ const CHINESE_PRIMARY_LANG: u16 = 0x004;
 
 /// 每次前台程序、输入布局或规则配置变化时只决策一次。
 pub struct AutoSwitcher {
-    last_key: Option<(String, usize, u32, usize, u16, u64, u64)>,
-    covered_focus: Option<usize>,
+    last_key: Option<(String, usize, u32, u16, u64)>,
+    covered_focus: bool,
 }
 
 impl AutoSwitcher {
-    pub const fn new() -> Self { Self { last_key: None, covered_focus: None } }
+    pub const fn new() -> Self { Self { last_key: None, covered_focus: false } }
 
-    pub fn update<'a>(&mut self, snap: Option<&'a ForegroundSnapshot>, enabled: bool, matched: bool, default_is_zh: bool, rule_generation: u64, focus_generation: u64, editable_focus: Option<HWND>, _activity_generation: u64) -> Option<(bool, &'a ForegroundSnapshot)> {
+    pub fn update<'a>(&mut self, snap: Option<&'a ForegroundSnapshot>, enabled: bool, matched: bool, default_is_zh: bool, rule_generation: u64, _focus_generation: u64, editable_focus: Option<HWND>, _activity_generation: u64) -> Option<(bool, &'a ForegroundSnapshot)> {
         if !enabled { *self = Self::new(); return None; }
         let ctx = snap?;
         let exe = ctx.exe.as_ref()?.to_lowercase();
-        let key = (exe, ctx.fore.0 as usize, ctx.tid, ctx.ime_focus_hwnd.0 as usize, ctx.langid, rule_generation, focus_generation);
-        let editable = editable_focus.map(|hwnd| hwnd.0 as usize);
+        let key = (exe, ctx.fore.0 as usize, ctx.tid, ctx.langid, rule_generation);
+        let entered = editable_focus.is_some() && !self.covered_focus;
         let changed = self.last_key.as_ref() != Some(&key);
-        let entered = editable.is_some() && editable != self.covered_focus;
         self.last_key = Some(key);
-        if changed || entered { self.covered_focus = editable.or(Some(ctx.focus_hwnd.0 as usize)); }
+        if changed {
+            self.covered_focus = editable_focus.is_some() || ctx.focus_hwnd != HWND::default();
+        } else {
+            self.covered_focus |= editable_focus.is_some();
+        }
         if !changed && !entered { return None; }
-        debug!("[ime_switcher] 决策 前台=0x{:x} 可编辑焦点={editable:?} 前台或规则变化={changed} 进入编辑焦点={entered}", ctx.fore.0 as usize);
+        debug!("[ime_switcher] 决策 前台=0x{:x} 可编辑焦点={editable_focus:?} 前台或规则变化={changed} 初次进入编辑焦点={entered}", ctx.fore.0 as usize);
         Some((target_is_native(default_is_zh, matched), ctx))
     }
 
@@ -71,18 +73,27 @@ pub fn current_keyboard_layout(tid: u32) -> usize {
     unsafe { GetKeyboardLayout(tid) }.0 as usize
 }
 
-pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool, generation: u64, enabled: &std::sync::atomic::AtomicBool, monitor: &ActivityMonitor, expected_focus_generation: u64, expected_hkl: usize) -> SwitchOutcome {
+/// 自动切换按顶层窗口决策；子控件焦点变化不改变这个目标身份。
+pub fn same_foreground_context(expected: &ForegroundSnapshot, current: &ForegroundSnapshot) -> bool {
+    expected.fore == current.fore
+        && expected.tid == current.tid
+        && expected.exe == current.exe
+        && expected.langid == current.langid
+        && expected.primary_lang == current.primary_lang
+        && expected.elevated == current.elevated
+}
+
+pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool, generation: u64, enabled: &std::sync::atomic::AtomicBool, expected_hkl: usize) -> SwitchOutcome {
     let hkl = current_keyboard_layout(ctx.tid);
     if hkl == 0 || hkl != expected_hkl {
         debug!("[nova] stage=precheck reason=invalid-or-changed-hkl sender_called=false");
         return SwitchOutcome::CancelledBeforeSend;
     }
-    // Ordinary typing or pointer movement after focus must not silently swallow the one-shot.
-    // Focus, window snapshot, layout and configuration changes still cancel before dispatch.
-    let valid = || monitor.focus_generation() == expected_focus_generation
-        && crate::config::generation() == generation
+    // Same top-level app focus may move between child edit controls while the 80ms request waits.
+    // Preserve the app-level decision and cancel only when its foreground identity/layout changes.
+    let valid = || crate::config::generation() == generation
         && enabled.load(std::sync::atomic::Ordering::SeqCst)
-        && crate::snapshot_current(Some(ctx))
+        && ForegroundSnapshot::capture().is_some_and(|current| same_foreground_context(ctx, &current))
         && unsafe { GetKeyboardLayout(ctx.tid) }.0 as usize == hkl;
     if !valid() {
         debug!("[nova] stage=precheck context_current=false sender_called=false");
@@ -137,16 +148,14 @@ pub fn make_toggle_task(
     enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     toggle: fn(),
 ) -> Box<dyn FnOnce() + Send> {
-    let expected_focus = expected.focus_hwnd.0 as isize;
-    let expected_fore = expected.fore.0 as isize;
-    let expected_langid = expected.langid;
-    let expected_tid = expected.tid;
-    let expected_ime_focus = expected.ime_focus_hwnd.0 as isize;
+    let expected = expected.clone();
+    let expected_hkl = current_keyboard_layout(expected.tid);
     Box::new(move || {
         let Some(snap) = ForegroundSnapshot::capture() else { return; };
-        let valid = |s: &ForegroundSnapshot| s.fore.0 as isize == expected_fore
-            && s.focus_hwnd.0 as isize == expected_focus && s.langid == expected_langid
-            && s.tid == expected_tid && s.ime_focus_hwnd.0 as isize == expected_ime_focus
+        // Switch rules are per app/window: after mouse release, probe the live child control in that same top-level.
+        let valid = |s: &ForegroundSnapshot| expected_hkl != 0
+            && same_foreground_context(&expected, s)
+            && current_keyboard_layout(s.tid) == expected_hkl
             && crate::config::generation() == generation
             && enabled.load(std::sync::atomic::Ordering::SeqCst);
         if valid(&snap)
@@ -161,7 +170,7 @@ pub fn make_toggle_task(
 
 #[cfg(test)]
 mod tests {
-    use super::{supports_chinese_layout, target_is_native, toggle_needed, AutoSwitcher};
+    use super::{same_foreground_context, supports_chinese_layout, target_is_native, toggle_needed, AutoSwitcher};
     use crate::ime_detector::LangCode;
     use crate::win_ctx::ForegroundSnapshot;
     use windows::Win32::Foundation::HWND;
@@ -181,6 +190,20 @@ mod tests {
             langid: primary_lang,
             primary_lang,
         }
+    }
+
+    #[test]
+    fn nova_pending_context_ignores_child_focus_but_tracks_top_window() {
+        let mut expected = snapshot("qq.exe", 0x004);
+        expected.fore = HWND(10usize as *mut _);
+        expected.tid = 11;
+        let mut current = expected.clone();
+        current.focus_hwnd = HWND(21usize as *mut _);
+        current.ime_focus_hwnd = HWND(22usize as *mut _);
+        current.caret_hwnd = HWND(23usize as *mut _);
+        assert!(same_foreground_context(&expected, &current));
+        current.fore = HWND(12usize as *mut _);
+        assert!(!same_foreground_context(&expected, &current));
     }
 
     #[test]
@@ -241,7 +264,7 @@ mod tests {
         // 一次探测失败不应把同一输入框误当成新焦点。
         assert!(state.update(Some(&app), true, false, true, 1, 0, None, 0).is_none());
         assert!(state.update(Some(&app), true, false, true, 1, 0, Some(first), 0).is_none());
-        assert!(state.update(Some(&app), true, false, true, 1, 0, Some(second), 0).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, 0, Some(second), 0).is_none());
         app.fore = HWND(11usize as *mut _);
         assert!(state.update(Some(&app), true, false, true, 1, 0, Some(second), 0).is_some());
         assert!(state.update(Some(&app), true, false, true, 2, 0, Some(second), 0).is_some());
@@ -259,18 +282,22 @@ mod tests {
         app.focus_hwnd = HWND(2usize as *mut _);
         assert!(state.update(Some(&app), true, false, true, 1, 0, None, 0).is_none());
         let second = Some(app.focus_hwnd);
-        assert!(state.update(Some(&app), true, false, true, 1, 0, second, 0).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, 0, second, 0).is_none());
         assert!(state.update(Some(&app), true, false, true, 2, 0, None, 0).is_some());
         assert!(state.update(Some(&app), true, false, true, 2, 0, second, 0).is_none());
     }
 
     #[test]
-    fn focus_generation_retriggers_same_window_decision() {
+    fn focus_generation_does_not_repeat_decision_but_foreground_change_does() {
         let mut state = AutoSwitcher::new();
-        let app = snapshot("editor.exe", 4);
+        let mut app = snapshot("editor.exe", 4);
+        app.fore = HWND(10usize as *mut _);
+        app.focus_hwnd = HWND(20usize as *mut _);
         assert!(state.update(Some(&app), true, false, true, 1, 10, None, 0).is_some());
-        assert!(state.update(Some(&app), true, false, true, 1, 10, None, 0).is_none());
-        assert!(state.update(Some(&app), true, false, true, 1, 11, None, 0).is_some());
+        app.ime_focus_hwnd = HWND(22usize as *mut _);
+        assert!(state.update(Some(&app), true, false, true, 1, 11, Some(HWND(21usize as *mut _)), 0).is_none());
+        app.fore = HWND(11usize as *mut _);
+        assert!(state.update(Some(&app), true, false, true, 1, 12, Some(HWND(22usize as *mut _)), 0).is_some());
     }
 
     #[test]

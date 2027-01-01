@@ -2,7 +2,7 @@
 
 use cpui::Ui;
 
-use crate::config::Config;
+use crate::config::{Config, SwitchMethod};
 
 use super::super::components::{render_process_match, FilterInputs};
 use super::super::locale::GuiStrings;
@@ -12,6 +12,29 @@ use super::{PageChange, PageOutcome};
 
 #[derive(Clone, Copy, PartialEq)]
 enum State { Zh, En }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Method { Ime, Shift, CtrlSpace }
+
+impl From<SwitchMethod> for Method {
+    fn from(value: SwitchMethod) -> Self {
+        match value {
+            SwitchMethod::ImeMessage => Self::Ime,
+            SwitchMethod::SimulateShift => Self::Shift,
+            SwitchMethod::CtrlSpace => Self::CtrlSpace,
+        }
+    }
+}
+
+impl From<Method> for SwitchMethod {
+    fn from(value: Method) -> Self {
+        match value {
+            Method::Ime => Self::ImeMessage,
+            Method::Shift => Self::SimulateShift,
+            Method::CtrlSpace => Self::CtrlSpace,
+        }
+    }
+}
 
 pub fn render(
     ui: &mut Ui<'_>,
@@ -34,6 +57,19 @@ pub fn render(
     ui.card().disabled(!draft.autoswitch.enable).children(|ui| {
         let row_h = ui.theme().control_height;
         ui.row().w_fill().h(row_h).items_center().gap(8).children(|ui| {
+            ui.text(strings.switch_method);
+            ui.spacer();
+            let mut method = Method::from(draft.autoswitch.method);
+            if ui.segmented(&mut method).children(|group| {
+                group.item(Method::Ime, strings.method_ime);
+                group.item(Method::Shift, strings.method_shift);
+                group.item(Method::CtrlSpace, strings.method_ctrl_space);
+            }) {
+                draft.autoswitch.method = method.into();
+                change.discrete = true;
+            }
+        });
+        ui.row().w_fill().h(row_h).items_center().gap(8).children(|ui| {
             ui.text(strings.default_state);
             ui.spacer();
             let mut state = if draft.autoswitch.default_is_zh() { State::Zh } else { State::En };
@@ -55,4 +91,21 @@ pub fn render(
     });
 
     PageOutcome { change, ..Default::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Method;
+    use crate::config::SwitchMethod;
+
+    #[test]
+    fn method_selector_roundtrips_all_switch_methods() {
+        for method in SwitchMethod::ALL {
+            let selected = Method::from(method);
+            assert_eq!(SwitchMethod::from(selected), method);
+        }
+        assert_eq!(SwitchMethod::from(Method::Ime), SwitchMethod::ImeMessage);
+        assert_eq!(SwitchMethod::from(Method::Shift), SwitchMethod::SimulateShift);
+        assert_eq!(SwitchMethod::from(Method::CtrlSpace), SwitchMethod::CtrlSpace);
+    }
 }

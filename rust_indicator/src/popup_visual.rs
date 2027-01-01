@@ -10,7 +10,11 @@ pub fn line_height(font_size: u32) -> f32 {
 pub const FALLBACK_BG_ARGB: u32 = 0xFF454B55;
 pub const FONT_FAMILY: &str = "Segoe UI";
 pub const TEXT: u32 = 0xFAF8F7;
-pub const CAPS_TEXT: u32 = 0xF2B84B;
+pub const CAPS_TEXT: u32 = TEXT;
+
+pub fn popup_window_key(foreground: isize, editable_focus: isize, repeat_on_focus: bool) -> isize {
+    if repeat_on_focus { editable_focus } else { foreground }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisualSpec {
@@ -39,6 +43,19 @@ pub fn argb_to_colorref(argb: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_text_matches_regular_popup_text() {
+        assert_eq!(CAPS_TEXT, TEXT);
+        assert_eq!(CAPS_TEXT, 0xFAF8F7);
+    }
+
+    #[test]
+    fn popup_window_key_tracks_top_level_unless_repeat_is_enabled() {
+        assert_eq!(popup_window_key(10, 101, false), 10);
+        assert_eq!(popup_window_key(10, 102, false), 10);
+        assert_ne!(popup_window_key(10, 101, true), popup_window_key(10, 102, true));
+    }
 
     #[test]
     fn popup_spec_includes_padding_and_opacity() {

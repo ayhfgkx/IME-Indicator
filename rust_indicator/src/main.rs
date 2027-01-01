@@ -291,6 +291,7 @@ struct DetectorWorker {
     popup_signature: Option<(isize, String)>,
     popup_deadline: Option<Instant>,
     popup_editable_focus: Option<isize>,
+    popup_foreground: isize,
     ime_detector: ImeDetector,
     switcher: AutoSwitcher,
     color: u32,
@@ -335,6 +336,7 @@ impl DetectorWorker {
             popup_signature: None,
             popup_deadline: None,
             popup_editable_focus: None,
+            popup_foreground: 0,
             ime_detector: ImeDetector::new(),
             switcher: AutoSwitcher::new(),
             color: 0,
@@ -389,14 +391,26 @@ impl DetectorWorker {
         let cfg = &self.watcher.cfg;
         let focus_generation = self.monitor.focus_generation();
         let snap = ForegroundSnapshot::capture();
+        let foreground_id = snap.as_ref().map_or(0, |ctx| ctx.fore.0 as isize);
+        let foreground_changed = foreground_id != self.popup_foreground;
+        if foreground_changed {
+            self.popup_foreground = foreground_id;
+            if !cfg.text_popup.repeat_on_focus {
+                self.popup_signature = None;
+                self.popup_deadline = None;
+                self.popup_overlay.set_visible(false);
+            }
+        }
         if focus_generation != self.caret_focus_generation {
             self.fresh_caret_pos = None;
             self.caret_result = None;
-            self.popup_signature = None;
-            self.popup_deadline = None;
-            self.popup_editable_focus = None;
+            if cfg.text_popup.repeat_on_focus || foreground_changed {
+                self.popup_signature = None;
+                self.popup_deadline = None;
+                self.popup_editable_focus = None;
+                self.popup_overlay.set_visible(false);
+            }
             self.caret_overlay.set_visible(false);
-            self.popup_overlay.set_visible(false);
         }
         let decision_generation = self.monitor.activity_generation();
         let auto = self.shared.auto_switch.load(Ordering::SeqCst);
@@ -407,31 +421,37 @@ impl DetectorWorker {
         let raw = self.ime_detector.raw_observation();
         let mut due_nova_outcome = None;
         let pending_nova_processed = self.pending_nova.is_some();
-        if let Some(pending) = self.pending_nova.take() {
-            let ime_window_changed = wm_ime_window_changed(pending.raw_before, raw);
-            let mode_changed = wm_mode_changed(pending.raw_before, raw);
-            let activity_changed = pending.activity_generation != decision_generation;
-            let activity_changed_without_readback = activity_changed
-                && (!raw_observation_fresh(pending.raw_before) || !raw_observation_fresh(raw));
-            let manual_change_observed = pending_manual_change_observed(pending.raw_before, raw, activity_changed);
-            if cfg.autoswitch.method != SwitchMethod::ImeMessage || !auto
-                || pending.focus_generation != focus_generation
-                || pending.config_generation != self.watcher.last_gen
-                || ime_switcher::current_keyboard_layout(pending.snapshot.tid) != pending.keyboard_layout
-                || !snapshots_match(Some(&pending.snapshot), snap.as_ref())
-                || manual_change_observed
-            {
-                let reason = if ime_window_changed { "ime-window-changed-during-delay" }
-                    else if activity_changed && mode_changed { "manual-wm-mode-change-during-delay" }
-                    else if activity_changed_without_readback { "activity-without-fresh-wm-readback" }
-                    else { "context-changed" };
-                debug!("[ime_switcher] Nova initial request cancelled outcome=CancelledBeforeSend sender_called=false reason={reason}");
-            } else if Instant::now() >= pending.due {
-                due_nova_outcome = Some(ime_switcher::apply_ime_message(&pending.snapshot, pending.target,
-                    pending.config_generation, &self.shared.auto_switch, &self.monitor,
-                    pending.focus_generation, pending.keyboard_layout));
-            } else {
+        if let Some(mut pending) = self.pending_nova.take() {
+            let context_valid = cfg.autoswitch.method == SwitchMethod::ImeMessage && auto
+                && pending.config_generation == self.watcher.last_gen
+                && ime_switcher::current_keyboard_layout(pending.snapshot.tid) == pending.keyboard_layout
+                && snap.as_ref().is_some_and(|current| ime_switcher::same_foreground_context(&pending.snapshot, current));
+            if !context_valid {
+                debug!("[ime_switcher] Nova initial request cancelled outcome=CancelledBeforeSend sender_called=false reason=context-changed");
+            } else if pending.focus_generation != focus_generation {
+                // A child focus event means Nova is still switching its active session; restart the settle window.
+                pending.focus_generation = focus_generation;
+                pending.activity_generation = decision_generation;
+                pending.raw_before = raw;
+                pending.due = Instant::now() + Duration::from_millis(80);
+                debug!("[ime_switcher] same-window focus changed; Nova settle window restarted delay_ms=80");
                 self.pending_nova = Some(pending);
+            } else {
+                let input_activity_changed = pending.activity_generation != decision_generation;
+                let manual_change_observed = pending_manual_change_observed(pending.raw_before, raw, input_activity_changed);
+                if manual_change_observed {
+                    let ime_window_changed = wm_ime_window_changed(pending.raw_before, raw);
+                    let mode_changed = wm_mode_changed(pending.raw_before, raw);
+                    let reason = if ime_window_changed { "ime-window-changed-after-stable-focus" }
+                        else if mode_changed { "manual-wm-mode-change-after-stable-focus" }
+                        else { "activity-without-fresh-wm-readback" };
+                    debug!("[ime_switcher] Nova initial request cancelled outcome=CancelledBeforeSend sender_called=false reason={reason}");
+                } else if Instant::now() >= pending.due {
+                    due_nova_outcome = Some(ime_switcher::apply_ime_message(&pending.snapshot, pending.target,
+                        pending.config_generation, &self.shared.auto_switch, pending.keyboard_layout));
+                } else {
+                    self.pending_nova = Some(pending);
+                }
             }
         }
         let elevated = snap.as_ref().is_some_and(|s| s.elevated);
@@ -509,7 +529,8 @@ impl DetectorWorker {
                 decided_before_probe = true;
                 if let Some(ctx) = snap.as_ref().filter(|ctx| snapshots_match(Some(ctx), snap.as_ref())) {
                     self.pending_nova = Some(PendingNovaRequest { target, snapshot: ctx.clone(),
-                        config_generation: self.watcher.last_gen, focus_generation,
+                        config_generation: self.watcher.last_gen,
+                        focus_generation,
                         activity_generation: decision_generation,
                         keyboard_layout: ime_switcher::current_keyboard_layout(ctx.tid),
                         raw_before: raw,
@@ -607,7 +628,8 @@ impl DetectorWorker {
             )
         };
         if let Some((target, ctx)) = post_decision {
-            let still_current = snapshot_current(Some(ctx));
+            let still_current = ForegroundSnapshot::capture().as_ref()
+                .is_some_and(|current| ime_switcher::same_foreground_context(ctx, current));
             if !still_current {
                 debug!("[ime_switcher] 前台或焦点已变化，取消过期决策");
                 self.switcher.failed(ctx, post_decision_generation);
@@ -617,7 +639,8 @@ impl DetectorWorker {
                 );
             } else {
                 self.pending_nova = Some(PendingNovaRequest { target, snapshot: ctx.clone(),
-                    config_generation: self.watcher.last_gen, focus_generation,
+                    config_generation: self.watcher.last_gen,
+                    focus_generation,
                     activity_generation: post_decision_generation,
                     keyboard_layout: ime_switcher::current_keyboard_layout(ctx.tid),
                     raw_before: raw,
@@ -658,7 +681,10 @@ impl DetectorWorker {
         // Keep the window focus for the existing popup signature; separately track editable focus
         // so repeat mode can detect entering an edit control even when the window HWND is unchanged.
         let popup_focus = if cfg.text_popup.enable {
-            probe.as_ref().and_then(|p| p.focus).map(|h| HWND(h as *mut _))
+            let editable = probe.as_ref().and_then(|p| p.editable_focus()).map(|h| HWND(h as *mut _));
+            let foreground = snap.as_ref().map_or(0, |ctx| ctx.fore.0 as isize);
+            let editable_id = editable.map_or(foreground, |hwnd| hwnd.0 as isize);
+            Some(HWND(popup_visual::popup_window_key(foreground, editable_id, cfg.text_popup.repeat_on_focus) as *mut _))
         } else {
             None
         };
@@ -790,13 +816,13 @@ fn wm_mode_changed(before: Option<RawImeObservation>, after: Option<RawImeObserv
 fn pending_manual_change_observed(
     before: Option<RawImeObservation>,
     after: Option<RawImeObservation>,
-    activity_changed: bool,
+    activity_changed_since_focus_stable: bool,
 ) -> bool {
-    wm_ime_window_changed(before, after)
-        || (activity_changed
-            && (wm_mode_changed(before, after)
-                || !raw_observation_fresh(before)
-                || !raw_observation_fresh(after)))
+    activity_changed_since_focus_stable
+        && (wm_ime_window_changed(before, after)
+            || wm_mode_changed(before, after)
+            || !raw_observation_fresh(before)
+            || !raw_observation_fresh(after))
 }
 
 fn switch_outcome_detail(outcome: SwitchOutcome) -> &'static str {
