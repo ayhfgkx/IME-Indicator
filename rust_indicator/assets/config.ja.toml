@@ -53,7 +53,7 @@ repeat_on_focus = false # 入力欄に戻るたびに再通知
 [autoswitch]
 enable = true          # 自動切替の初期状態（トレイメニューで切替可）
 default_state = "zh"  # デフォルト入力状態: zh / en
-method = "ime"         # 切替方法: ime / shift / ctrl_space
+method = "ime"         # ime: 汎用 WM_IME_CONTROL；nova: Nova active/last session IPC (ascii_mode)
 match = []              # 例外アプリはデフォルトと逆の状態に切替。exe 名のみ、* / ? 可
 
 [ime_comp]

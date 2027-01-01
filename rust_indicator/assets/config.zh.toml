@@ -53,7 +53,7 @@ repeat_on_focus = false # 切回可编辑输入框时再次提醒
 [autoswitch]
 enable = true          # 自动切换开关（运行时可用托盘菜单切换）
 default_state = "zh"  # 默认输入状态：zh / en
-method = "ime"         # 切换方式: ime / shift / ctrl_space
+method = "ime"         # ime: 通用 WM_IME_CONTROL；nova: Nova active/last session IPC（ascii_mode）
 match = []              # 例外程序名单：命中后切为与默认状态相反的状态；只填 exe 文件名，支持 * / ?
 
 [ime_comp]

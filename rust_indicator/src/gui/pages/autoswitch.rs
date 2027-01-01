@@ -14,25 +14,17 @@ use super::{PageChange, PageOutcome};
 enum State { Zh, En }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Method { Ime, Shift, CtrlSpace }
+enum Method { Ime, Nova }
 
 impl From<SwitchMethod> for Method {
     fn from(value: SwitchMethod) -> Self {
-        match value {
-            SwitchMethod::ImeMessage => Self::Ime,
-            SwitchMethod::SimulateShift => Self::Shift,
-            SwitchMethod::CtrlSpace => Self::CtrlSpace,
-        }
+        match value { SwitchMethod::Ime => Self::Ime, SwitchMethod::Nova => Self::Nova }
     }
 }
 
 impl From<Method> for SwitchMethod {
     fn from(value: Method) -> Self {
-        match value {
-            Method::Ime => Self::ImeMessage,
-            Method::Shift => Self::SimulateShift,
-            Method::CtrlSpace => Self::CtrlSpace,
-        }
+        match value { Method::Ime => Self::Ime, Method::Nova => Self::Nova }
     }
 }
 
@@ -62,8 +54,7 @@ pub fn render(
             let mut method = Method::from(draft.autoswitch.method);
             if ui.segmented(&mut method).children(|group| {
                 group.item(Method::Ime, strings.method_ime);
-                group.item(Method::Shift, strings.method_shift);
-                group.item(Method::CtrlSpace, strings.method_ctrl_space);
+                group.item(Method::Nova, strings.method_nova);
             }) {
                 draft.autoswitch.method = method.into();
                 change.discrete = true;
@@ -99,13 +90,10 @@ mod tests {
     use crate::config::SwitchMethod;
 
     #[test]
-    fn method_selector_roundtrips_all_switch_methods() {
+    fn method_selector_roundtrips_both_switch_methods() {
+        assert_eq!(SwitchMethod::ALL, [SwitchMethod::Ime, SwitchMethod::Nova]);
         for method in SwitchMethod::ALL {
-            let selected = Method::from(method);
-            assert_eq!(SwitchMethod::from(selected), method);
+            assert_eq!(SwitchMethod::from(Method::from(method)), method);
         }
-        assert_eq!(SwitchMethod::from(Method::Ime), SwitchMethod::ImeMessage);
-        assert_eq!(SwitchMethod::from(Method::Shift), SwitchMethod::SimulateShift);
-        assert_eq!(SwitchMethod::from(Method::CtrlSpace), SwitchMethod::CtrlSpace);
     }
 }

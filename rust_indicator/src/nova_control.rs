@@ -1,130 +1,340 @@
-//! Nova 服务端命令适配器；调用方按用户的 Nova 使用配置选择，并验证前台上下文。
-//! 本模块不查询当前 TSF profile，也不保证 session 0 对应当前焦点控件。
-//!
-//! session_id 为 0 时由服务端选择当前或上次会话；Nova 的 global_ascii 配置
-//! 可能使更改影响所有会话。消息送达不代表会话存在或模式已改变。
+//! Bounded client for Nova's official named-pipe IPC.
 
-use windows::core::w;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, WM_COMMAND};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::win_ctx::{process_exe, send_message_timeout};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetOverlappedResult, ReadFile, WaitNamedPipeW, WriteFile, FILE_FLAG_OVERLAPPED,
+    OPEN_EXISTING,
+};
+use windows::Win32::System::IO::{CancelIoEx, OVERLAPPED};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-const TIMEOUT_MS: u32 = 80;
+const GET_ASCII_MODE: u32 = 0x8013;
+const SET_ASCII_MODE: u32 = 0x8014;
+const IO_TIMEOUT: Duration = Duration::from_millis(180);
+const BUSY_WAIT_MS: u32 = 30;
+const CANCEL_SETTLE_MS: u32 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NovaControlResult {
-    /// 发送前任一上下文校验失败，sender 未调用。
-    CancelledBeforeSend,
-    /// 找不到服务窗口或无法验证其进程名；sender 未调用。
-    UnavailableBeforeSend,
-    /// 消息已送达，但不能确认目标会话或输入模式。
-    DeliveredUnconfirmed,
-    /// SendMessageTimeout 已返回，但调用后上下文 generation 已变化。
-    ContextChangedAfterSend,
-    /// 已尝试发送但无消息回执；超时后命令仍可能执行。
-    TimedOutOrFailed,
+pub enum NovaMode {
+    Chinese,
+    English,
 }
 
-/// 同步发送一次 Nova 模式命令，不保存调用方闭包或上下文。
-/// `valid` 在查找后、发送前和发送后调用；发送前失败保证 sender 未调用。
-pub fn set_native(native: bool, valid: impl Fn() -> bool) -> NovaControlResult {
-    apply(native, valid, find_server, |hwnd, command| {
-        send_message_timeout(hwnd, WM_COMMAND, command, 0, TIMEOUT_MS)
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NovaIpcError {
+    PipeUnavailable(u32),
+    IoTimeout,
+    IoError(u32),
+    InvalidReply(u32),
 }
 
-fn find_server() -> Option<HWND> {
-    unsafe {
-        let hwnd = FindWindowW(w!("NovaIPCWindow_1.0"), None).ok()?;
-        let mut pid = 0;
-        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 {
-            return None;
-        }
-        process_exe(pid)
-            .filter(|name| name.eq_ignore_ascii_case("novaserver.exe"))
-            .map(|_| hwnd)
-    }
+pub fn get_ascii_mode(session_id: u32) -> Result<Option<NovaMode>, NovaIpcError> {
+    decode_mode(transact(GET_ASCII_MODE, 0, session_id)?)
 }
 
-fn apply<T>(
-    native: bool,
-    valid: impl Fn() -> bool,
-    find: impl FnOnce() -> Option<T>,
-    send: impl FnOnce(T, usize) -> Option<usize>,
-) -> NovaControlResult {
-    let command = if native { 40014 } else { 40013 };
-    log::debug!("[nova] stage=find target={} session=0 command={} lparam=0", if native { "zh" } else { "en" }, command);
-    let server = find();
-    log::debug!("[nova] stage=find result=present:{}", server.is_some());
-    if !valid() {
-        log::debug!("[nova] stage=precheck cancelled sender_called=false");
-        return NovaControlResult::CancelledBeforeSend;
-    }
-    let Some(server) = server else {
-        log::debug!("[nova] stage=precheck unavailable sender_called=false");
-        return NovaControlResult::UnavailableBeforeSend;
+pub fn set_ascii_mode(
+    session_id: u32,
+    mode: NovaMode,
+) -> Result<Option<NovaMode>, NovaIpcError> {
+    let value = match mode {
+        NovaMode::Chinese => 0,
+        NovaMode::English => 1,
     };
-    log::debug!("[nova] stage=precheck context_current=true sender_called=false");
-    log::debug!("[nova] stage=pre-send checking server_present=true command={command} wparam={command} lparam=0");
-    if !valid() {
-        log::debug!("[nova] stage=pre-send cancelled sender_called=false");
-        return NovaControlResult::CancelledBeforeSend;
+    decode_mode(transact(SET_ASCII_MODE, value, session_id)?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NovaOperation {
+    Get,
+    Set { target: NovaMode },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NovaReply {
+    pub id: u64,
+    /// Window/layout generation captured when the request was submitted.
+    pub generation: u64,
+    /// Focus generation captured when the request was submitted.
+    pub focus_generation: u64,
+    pub operation: NovaOperation,
+    pub result: Result<Option<NovaMode>, NovaIpcError>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NovaRequest {
+    id: u64,
+    generation: u64,
+    focus_generation: u64,
+    operation: NovaOperation,
+}
+
+/// Single-threaded, single-flight queue for bounded Nova pipe transactions.
+pub struct AsyncNova {
+    requests: SyncSender<NovaRequest>,
+    replies: Receiver<NovaReply>,
+}
+
+impl AsyncNova {
+    pub fn new() -> Self {
+        let (request_tx, request_rx) = mpsc::sync_channel::<NovaRequest>(1);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(request) = request_rx.recv() {
+                let result = match request.operation {
+                    NovaOperation::Get => get_ascii_mode(0),
+                    NovaOperation::Set { target, .. } => set_ascii_mode(0, target),
+                };
+                if reply_tx.send(NovaReply {
+                    id: request.id,
+                    generation: request.generation,
+                    focus_generation: request.focus_generation,
+                    operation: request.operation,
+                    result,
+                }).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { requests: request_tx, replies: reply_rx }
     }
-    log::debug!("[nova] stage=pre-send sender_called=true command={command} wparam={command} lparam=0");
-    let result = send(server, command);
-    log::debug!("[nova] stage=SendMessageTimeout result={result:?}");
-    let current = valid();
-    log::debug!("[nova] stage=postcheck context_current={current} send_returned={}", result.is_some());
-    if result.is_some() && !current {
-        NovaControlResult::ContextChangedAfterSend
-    } else if result.is_some() {
-        NovaControlResult::DeliveredUnconfirmed
+
+    pub fn submit(&self, id: u64, generation: u64, focus_generation: u64, operation: NovaOperation) -> bool {
+        match self.requests.try_send(NovaRequest { id, generation, focus_generation, operation }) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    pub fn poll(&self) -> Option<NovaReply> {
+        match self.replies.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
+        }
+    }
+}
+
+fn decode_mode(reply: u32) -> Result<Option<NovaMode>, NovaIpcError> {
+    match reply {
+        0 => Ok(None),
+        1 => Ok(Some(NovaMode::Chinese)),
+        2 => Ok(Some(NovaMode::English)),
+        value => Err(NovaIpcError::InvalidReply(value)),
+    }
+}
+
+fn pipe_path() -> Result<Vec<u16>, NovaIpcError> {
+    // Weasel GetPipeName() uses getUsername() between these exact components.
+    let username = std::env::var_os("USERNAME").ok_or(NovaIpcError::PipeUnavailable(0))?;
+    if username.is_empty() {
+        return Err(NovaIpcError::PipeUnavailable(0));
+    }
+    let mut path: Vec<u16> = OsStr::new(&username).encode_wide().collect();
+    if path.contains(&0) {
+        return Err(NovaIpcError::PipeUnavailable(0));
+    }
+    let prefix: Vec<u16> = OsStr::new(r"\\.\pipe\").encode_wide().collect();
+    let suffix: Vec<u16> = OsStr::new(r"\NovaNamedPipe").encode_wide().collect();
+    let mut full = prefix;
+    full.append(&mut path);
+    full.extend(suffix);
+    full.push(0);
+    Ok(full)
+}
+
+fn transact(command: u32, wparam: u32, lparam: u32) -> Result<u32, NovaIpcError> {
+    let path = pipe_path()?;
+    let pipe = unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            0x8000_0000 | 0x4000_0000,
+            0,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            HANDLE::default(),
+        )
+    };
+    let pipe = match pipe {
+        Ok(handle) => handle,
+        Err(error) => {
+            let code = win32_code(&error);
+            if code == 231 {
+                if let Err(wait_error) =
+                    unsafe { WaitNamedPipeW(PCWSTR(path.as_ptr()), BUSY_WAIT_MS) }
+                {
+                    return Err(NovaIpcError::PipeUnavailable(win32_code(&wait_error)));
+                }
+                unsafe {
+                    CreateFileW(
+                        PCWSTR(path.as_ptr()),
+                        0x8000_0000 | 0x4000_0000,
+                        0,
+                        None,
+                        OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED,
+                        HANDLE::default(),
+                    )
+                }
+                .map_err(|e| NovaIpcError::PipeUnavailable(win32_code(&e)))?
+            } else {
+                return Err(NovaIpcError::PipeUnavailable(code));
+            }
+        }
+    };
+    let _pipe = Handle(pipe);
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let request = encode_packet(command, wparam, lparam);
+    // Nova's PipeChannel::Transact replies with the configured Res type (DWORD),
+    // not another PipeMessage. Reading 12 bytes here would wait for bytes that never arrive.
+    let mut response = [0u8; 4];
+    overlapped_exact(pipe, request, true, deadline)?;
+    overlapped_exact(pipe, &mut response, false, deadline)?;
+    let reply = u32::from_le_bytes(response);
+    Ok(reply)
+}
+
+fn overlapped_exact(
+    pipe: HANDLE,
+    bytes: &mut [u8],
+    write: bool,
+    deadline: Instant,
+) -> Result<(), NovaIpcError> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        if Instant::now() >= deadline {
+            return Err(NovaIpcError::IoTimeout);
+        }
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .map_err(|error| NovaIpcError::IoError(win32_code(&error)))?;
+        let mut operation = Box::new(PendingIo {
+            overlapped: OVERLAPPED {
+                hEvent: event,
+                ..Default::default()
+            },
+            buffer: bytes[offset..].to_vec(),
+        });
+        let io_result = unsafe {
+            if write {
+                WriteFile(pipe, &operation.buffer, None, Some(&mut operation.overlapped))
+            } else {
+                ReadFile(pipe, &mut operation.buffer, None, Some(&mut operation.overlapped))
+            }
+        };
+        if io_result.is_err() {
+            let code = GetLastError().0;
+            if code != 997 {
+                unsafe { CloseHandle(event) }.ok();
+                return Err(NovaIpcError::IoError(code));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait_ms = remaining.as_millis().max(1).min(u32::MAX as u128) as u32;
+        let wait = unsafe { WaitForSingleObject(event, wait_ms) };
+        if wait == WAIT_TIMEOUT {
+            unsafe { CancelIoEx(pipe, Some(&operation.overlapped)) };
+            let settled = unsafe { WaitForSingleObject(event, CANCEL_SETTLE_MS) } == WAIT_OBJECT_0;
+            if settled {
+                unsafe { CloseHandle(event) }.ok();
+            } else {
+                // Keep the buffer and OVERLAPPED alive if cancellation completion is delayed.
+                Box::leak(operation);
+            }
+            return Err(NovaIpcError::IoTimeout);
+        }
+        if wait != WAIT_OBJECT_0 {
+            let code = GetLastError().0;
+            unsafe { CancelIoEx(pipe, Some(&operation.overlapped)) };
+            let settled = unsafe { WaitForSingleObject(event, CANCEL_SETTLE_MS) } == WAIT_OBJECT_0;
+            if settled {
+                unsafe { CloseHandle(event) }.ok();
+            } else {
+                Box::leak(operation);
+            }
+            return Err(NovaIpcError::IoError(code));
+        }
+        let mut transferred = 0;
+        if let Err(error) = unsafe {
+            GetOverlappedResult(pipe, &operation.overlapped, &mut transferred, false)
+        } {
+            unsafe { CloseHandle(event) }.ok();
+            return Err(NovaIpcError::IoError(win32_code(&error)));
+        }
+        if transferred == 0 {
+            unsafe { CloseHandle(event) }.ok();
+            return Err(NovaIpcError::IoError(109));
+        }
+        if !write {
+            bytes[offset..offset + transferred as usize]
+                .copy_from_slice(&operation.buffer[..transferred as usize]);
+        }
+        offset += transferred as usize;
+        unsafe { CloseHandle(event) }.ok();
+    }
+    Ok(())
+}
+
+struct PendingIo {
+    overlapped: OVERLAPPED,
+    buffer: Vec<u8>,
+}
+
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) }.ok();
+    }
+}
+
+fn win32_code(error: &windows::core::Error) -> u32 {
+    let hresult = error.code().0 as u32;
+    if hresult & 0xffff_0000 == 0x8007_0000 {
+        hresult & 0xffff
     } else {
-        NovaControlResult::TimedOutOrFailed
+        hresult
     }
+}
+
+fn encode_packet(command: u32, wparam: u32, lparam: u32) -> [u8; 12] {
+    let mut packet = [0; 12];
+    packet[0..4].copy_from_slice(&command.to_le_bytes());
+    packet[4..8].copy_from_slice(&wparam.to_le_bytes());
+    packet[8..12].copy_from_slice(&lparam.to_le_bytes());
+    packet
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{apply, NovaControlResult::*};
-    use std::cell::Cell;
+    use super::{
+        decode_mode, encode_packet, NovaIpcError, NovaMode, GET_ASCII_MODE, SET_ASCII_MODE,
+    };
 
     #[test]
-    fn maps_modes_with_zero_lparam_and_zero_lresult_is_success() {
-        for (native, command) in [(true, 40014), (false, 40013)] {
-            let result = apply(native, || true, || Some(()), |(), cmd| {
-                assert_eq!(cmd, command);
-                Some(0)
-            });
-            assert_eq!(result, DeliveredUnconfirmed);
-        }
-        assert_eq!(apply(true, || true, || Some(()), |(), command| {
-            assert_eq!(command, 40014); None
-        }), TimedOutOrFailed);
+    fn command_ids_match_nova_protocol() {
+        assert_eq!(GET_ASCII_MODE, 0x8013);
+        assert_eq!(SET_ASCII_MODE, 0x8014);
     }
 
     #[test]
-    fn pre_send_cancellation_never_calls_sender() {
-        let checks = Cell::new(0);
-        let sent = Cell::new(false);
-        let result = apply(true, || { checks.set(checks.get() + 1); checks.get() == 1 },
-            || Some(()), |(), _| { sent.set(true); Some(1) });
-        assert_eq!(result, CancelledBeforeSend);
-        assert!(!sent.get());
+    fn encodes_official_commands_and_little_endian_fields() {
+        assert_eq!(encode_packet(GET_ASCII_MODE, 0, 0x1234), [0x13, 0x80, 0, 0, 0, 0, 0, 0, 0x34, 0x12, 0, 0]);
+        assert_eq!(encode_packet(SET_ASCII_MODE, 1, 7), [0x14, 0x80, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0]);
     }
 
     #[test]
-    fn classifies_post_send_context_change() {
-        let checks = Cell::new(0);
-        let result = apply(false, || { checks.set(checks.get() + 1); checks.get() < 3 },
-            || Some(()), |(), command| { assert_eq!(command, 40013); Some(1) });
-        assert_eq!(result, ContextChangedAfterSend);
-    }
-
-    #[test]
-    fn unavailable_and_timeout_are_distinct() {
-        assert_eq!(apply(true, || true, || None::<()>, |(), _| panic!()), UnavailableBeforeSend);
-        assert_eq!(apply(true, || true, || Some(()), |(), _| None), TimedOutOrFailed);
+    fn maps_reply_values() {
+        assert_eq!(decode_mode(0), Ok(None));
+        assert_eq!(decode_mode(1), Ok(Some(NovaMode::Chinese)));
+        assert_eq!(decode_mode(2), Ok(Some(NovaMode::English)));
+        assert_eq!(decode_mode(3), Err(NovaIpcError::InvalidReply(3)));
     }
 }

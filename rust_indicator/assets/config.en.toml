@@ -53,7 +53,7 @@ repeat_on_focus = false # Remind again when focus returns to an editable field
 [autoswitch]
 enable = true          # Auto-switch state (toggleable via tray menu)
 default_state = "zh"  # Default input state: zh / en
-method = "ime"         # Switch method: ime / shift / ctrl_space
+method = "ime"         # ime: generic WM_IME_CONTROL; nova: Nova active/last session IPC (ascii_mode)
 match = []              # Exception apps switch to the opposite state; exe filenames, * / ? wildcards
 
 [ime_comp]

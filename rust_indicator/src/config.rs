@@ -71,34 +71,28 @@ impl ProcessFilter {
 /// 自动切换方式（`[autoswitch] method`）
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SwitchMethod {
-    /// 发送 WM_IME_CONTROL 控制消息
+    /// 通用 WM_IME_CONTROL
     #[default]
-    ImeMessage,
-    /// 模拟一次 Shift 按键翻转
-    SimulateShift,
-    /// 模拟一次 Ctrl+空格 按键翻转
-    CtrlSpace,
+    Ime,
+    /// Nova 官方 session IPC
+    Nova,
 }
 
 impl SwitchMethod {
-    /// 全部变体（设置页展示顺序）；新增变体时必须同步，避免 UI 静默漏项
-    pub const ALL: [Self; 3] = [Self::ImeMessage, Self::SimulateShift, Self::CtrlSpace];
+    pub const ALL: [Self; 2] = [Self::Ime, Self::Nova];
 
-    /// 配置值映射；未知值返回 `None`，由解析层回退默认并回写
     pub fn parse(method: &str) -> Option<Self> {
         match method {
-            "ime" => Some(Self::ImeMessage),
-            "shift" => Some(Self::SimulateShift),
-            "ctrl_space" => Some(Self::CtrlSpace),
+            "ime" => Some(Self::Ime),
+            "nova" => Some(Self::Nova),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ImeMessage => "ime",
-            Self::SimulateShift => "shift",
-            Self::CtrlSpace => "ctrl_space",
+            Self::Ime => "ime",
+            Self::Nova => "nova",
         }
     }
 }
@@ -208,7 +202,7 @@ impl Default for Config {
             autoswitch: AutoswitchConfig {
                 enable: true,
                 default_state: "zh".to_string(),
-                method: SwitchMethod::ImeMessage,
+                method: SwitchMethod::Ime,
                 match_list: Vec::new(),
             },
             ime_comp: ProcessFilter {
@@ -1059,7 +1053,7 @@ mod tests {
         let (cfg, repaired) = parse_and_repair(bad);
         assert_eq!(cfg.tray.language, "auto");
         assert_eq!(cfg.autoswitch.default_state, "zh");
-        assert_eq!(cfg.autoswitch.method, SwitchMethod::ImeMessage);
+        assert_eq!(cfg.autoswitch.method, SwitchMethod::Ime);
         assert_eq!(cfg.caret.size, 5.0);
         assert_eq!(cfg.caret.offset_x, 0.0);
         assert_eq!(cfg.caret.offset_y, 0.0);
@@ -1079,14 +1073,9 @@ mod tests {
 
     #[test]
     fn test_switch_method_parse_roundtrip() {
-        for method in [
-            SwitchMethod::ImeMessage,
-            SwitchMethod::SimulateShift,
-            SwitchMethod::CtrlSpace,
-        ] {
-            assert_eq!(SwitchMethod::parse(method.as_str()), Some(method));
-        }
-        assert_eq!(SwitchMethod::parse("shift "), None);
+        assert_eq!(SwitchMethod::ALL, [SwitchMethod::Ime, SwitchMethod::Nova]);
+        assert_eq!(SwitchMethod::parse("ime"), Some(SwitchMethod::Ime));
+        assert_eq!(SwitchMethod::parse("nova"), Some(SwitchMethod::Nova));
         assert_eq!(SwitchMethod::parse("foo"), None);
     }
 
@@ -1156,7 +1145,7 @@ mod tests {
         );
         cfg.autoswitch.enable = false;
         cfg.autoswitch.default_state = "en".to_string();
-        cfg.autoswitch.method = SwitchMethod::SimulateShift;
+        cfg.autoswitch.method = SwitchMethod::Nova;
         cfg.autoswitch.match_list = vec!["notepad.exe".to_string(), "code.exe".to_string()];
 
         cfg.ime_comp.r#match = vec!["zed.exe".to_string(), "wezterm-gui.exe".to_string()];

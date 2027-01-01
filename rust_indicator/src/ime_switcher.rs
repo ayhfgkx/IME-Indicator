@@ -1,24 +1,24 @@
 //! IME 自动切换状态机与切换方式下发。
 //!
-//! 自动状态按前台程序、输入布局和规则配置变化触发。IME 消息方式直接设置目标；
-//! Shift / Ctrl+Space 是翻转操作，因此执行前必须重新探测真实状态。
+//! 自动状态按前台程序、输入布局和规则配置变化触发；generic IME 与 Nova session IPC
+//! 使用同一决策状态机，并分别报告发送与真实回读结果。
 
 #[path = "nova_control.rs"]
 pub(crate) mod nova_control;
 use log::debug;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_CONTROL, VK_SHIFT, VK_SPACE,
+    GetKeyboardLayout, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, VK_CAPITAL,
 };
-use crate::ime_detector::LangCode;
+use crate::win_ctx::{send_message_timeout, IMC_SETCONVERSIONMODE, IMC_SETOPENSTATUS, IME_CMODE_NATIVE, WM_IME_CONTROL};
 use crate::win_ctx::ForegroundSnapshot;
 
 const CHINESE_PRIMARY_LANG: u16 = 0x004;
 
 /// 每次前台程序、输入布局或规则配置变化时只决策一次。
 pub struct AutoSwitcher {
-    last_key: Option<(String, usize, u32, u16, u64)>,
+    last_key: Option<(String, usize, u32, usize, u16, u64)>,
     covered_focus: bool,
 }
 
@@ -28,8 +28,11 @@ impl AutoSwitcher {
     pub fn update<'a>(&mut self, snap: Option<&'a ForegroundSnapshot>, enabled: bool, matched: bool, default_is_zh: bool, rule_generation: u64, _focus_generation: u64, editable_focus: Option<HWND>, _activity_generation: u64) -> Option<(bool, &'a ForegroundSnapshot)> {
         if !enabled { *self = Self::new(); return None; }
         let ctx = snap?;
-        let exe = ctx.exe.as_ref()?.to_lowercase();
-        let key = (exe, ctx.fore.0 as usize, ctx.tid, ctx.langid, rule_generation);
+        if !supports_chinese_layout(ctx.primary_lang) {
+            *self = Self::new();
+            return None;
+        }
+        let key = switch_key(ctx, current_keyboard_layout(ctx.tid), rule_generation)?;
         let entered = editable_focus.is_some() && !self.covered_focus;
         let changed = self.last_key.as_ref() != Some(&key);
         self.last_key = Some(key);
@@ -49,26 +52,16 @@ impl AutoSwitcher {
 
 fn target_is_native(default_is_zh: bool, matched: bool) -> bool { default_is_zh ^ matched }
 
+fn switch_key(ctx: &ForegroundSnapshot, hkl: usize, rule_generation: u64) -> Option<(String, usize, u32, usize, u16, u64)> {
+    Some((ctx.exe.as_ref()?.to_lowercase(), ctx.fore.0 as usize, ctx.tid, hkl, ctx.langid, rule_generation))
+}
+
 pub fn supports_chinese_layout(primary_lang: u16) -> bool { primary_lang == CHINESE_PRIMARY_LANG }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SwitchOutcome { NovaDeliveredUnconfirmed, UnavailableBeforeSend, CancelledBeforeSend, DeliveryUnknown }
+pub enum SwitchOutcome { GenericSent, CapsLockStillOn, UnavailableBeforeSend, CancelledBeforeSend, DeliveryUnknown }
 
-fn nova_outcome(result: nova_control::NovaControlResult) -> SwitchOutcome {
-    use nova_control::NovaControlResult::*;
-    match result {
-        DeliveredUnconfirmed => SwitchOutcome::NovaDeliveredUnconfirmed,
-        CancelledBeforeSend => SwitchOutcome::CancelledBeforeSend,
-        UnavailableBeforeSend => SwitchOutcome::UnavailableBeforeSend,
-        ContextChangedAfterSend | TimedOutOrFailed => SwitchOutcome::DeliveryUnknown,
-    }
-}
-
-fn dispatch_if_valid(valid: impl FnOnce() -> bool, send: impl FnOnce() -> SwitchOutcome) -> SwitchOutcome {
-    if valid() { send() } else { SwitchOutcome::CancelledBeforeSend }
-}
-
-/// `ime` 按用户配置假设当前输入法为 Nova；这里不查询活动 TSF profile。
+/// Return the foreground thread's input layout for pending-switch validation.
 pub fn current_keyboard_layout(tid: u32) -> usize {
     unsafe { GetKeyboardLayout(tid) }.0 as usize
 }
@@ -83,106 +76,56 @@ pub fn same_foreground_context(expected: &ForegroundSnapshot, current: &Foregrou
         && expected.elevated == current.elevated
 }
 
-pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool, generation: u64, enabled: &std::sync::atomic::AtomicBool, expected_hkl: usize) -> SwitchOutcome {
-    let hkl = current_keyboard_layout(ctx.tid);
-    if hkl == 0 || hkl != expected_hkl {
-        debug!("[nova] stage=precheck reason=invalid-or-changed-hkl sender_called=false");
-        return SwitchOutcome::CancelledBeforeSend;
+/// Turn Caps Lock off before an automatic Chinese/English switch. No other key is injected.
+pub fn ensure_caps_lock_off() -> bool {
+    if !crate::win_ctx::caps_lock_on() {
+        return true;
     }
-    // Same top-level app focus may move between child edit controls while the 80ms request waits.
-    // Preserve the app-level decision and cancel only when its foreground identity/layout changes.
-    let valid = || crate::config::generation() == generation
-        && enabled.load(std::sync::atomic::Ordering::SeqCst)
-        && ForegroundSnapshot::capture().is_some_and(|current| same_foreground_context(ctx, &current))
-        && unsafe { GetKeyboardLayout(ctx.tid) }.0 as usize == hkl;
-    if !valid() {
-        debug!("[nova] stage=precheck context_current=false sender_called=false");
-        return SwitchOutcome::CancelledBeforeSend;
-    }
-    let result = nova_control::set_native(native, &valid);
-    let outcome = nova_outcome(result);
-    debug!("[ime_switcher] Nova WM_COMMAND target={} outcome={outcome:?}（已送达未确认；超时或上下文变化为状态未知）", if native { "zh" } else { "en" });
-    outcome
-}
-
-/// 按键翻转方式只在实测语言尚未达到目标时发送按键。
-pub fn toggle_needed(target_native: bool, current: LangCode) -> bool {
-    if target_native { current == LangCode::EN } else { current != LangCode::EN }
-}
-
-fn key_input(vk: VIRTUAL_KEY, keyup: bool) -> INPUT {
-    INPUT {
+    let key = |keyup| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: vk,
+                wVk: VK_CAPITAL,
                 dwFlags: if keyup { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
                 ..Default::default()
             },
         },
+    };
+    let inputs = [key(false), key(true)];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent == 1 {
+        // Release a partially accepted synthetic key-down so we do not leave Caps held.
+        let release = [key(true)];
+        unsafe { SendInput(&release, std::mem::size_of::<INPUT>() as i32) };
     }
+    sent > 0 && !crate::win_ctx::caps_lock_on()
 }
 
-fn send_keys(inputs: &[INPUT]) {
-    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent != inputs.len() as u32 {
-        debug!("[ime_switcher] 按键注入仅 {sent}/{} 个事件，可能被 UIPI 拦截", inputs.len());
-    }
-}
+/// Return the native conversion mode while preserving unrelated IME bits.
+fn native_conversion_mode(current: usize) -> usize { current | IME_CMODE_NATIVE as usize }
 
-pub fn simulate_shift() {
-    send_keys(&[key_input(VK_SHIFT, false), key_input(VK_SHIFT, true)]);
-}
-
-pub fn simulate_ctrl_space() {
-    send_keys(&[
-        key_input(VK_CONTROL, false), key_input(VK_SPACE, false),
-        key_input(VK_SPACE, true), key_input(VK_CONTROL, true),
-    ]);
-}
-
-pub fn make_toggle_task(
-    target_native: bool,
-    expected: &ForegroundSnapshot,
-    generation: u64,
-    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    toggle: fn(),
-) -> Box<dyn FnOnce() + Send> {
-    let expected_fore = expected.fore.0 as isize;
-    let expected_tid = expected.tid;
-    let expected_exe = expected.exe.clone();
-    let expected_langid = expected.langid;
-    let expected_primary_lang = expected.primary_lang;
-    let expected_elevated = expected.elevated;
-    let expected_hkl = current_keyboard_layout(expected.tid);
-    Box::new(move || {
-        let Some(snap) = ForegroundSnapshot::capture() else { return; };
-        // Switch rules are per app/window: after mouse release, probe the live child control in that same top-level.
-        // Capture scalar identity fields so this delayed task remains Send (HWND contains a raw pointer).
-        let valid = |s: &ForegroundSnapshot| expected_hkl != 0
-            && s.fore.0 as isize == expected_fore
-            && s.tid == expected_tid
-            && s.exe == expected_exe
-            && s.langid == expected_langid
-            && s.primary_lang == expected_primary_lang
-            && s.elevated == expected_elevated
-            && current_keyboard_layout(s.tid) == expected_hkl
-            && crate::config::generation() == generation
-            && enabled.load(std::sync::atomic::Ordering::SeqCst);
-        if valid(&snap)
-            && let Some(current) = crate::ime_detector::probe_lang(&snap)
-            && toggle_needed(target_native, current)
-            && ForegroundSnapshot::capture().is_some_and(|now| valid(&now))
-        {
-            toggle();
+/// Generic upstream IME path. English only closes the IME; Chinese opens it and
+/// sets only IME_CMODE_NATIVE, preserving every other conversion-mode bit.
+pub fn apply_generic_ime(ctx: &ForegroundSnapshot, native: bool) -> SwitchOutcome {
+    let ime = ctx.default_ime_wnd();
+    if ime == HWND::default() { return SwitchOutcome::UnavailableBeforeSend; }
+    let opened = send_message_timeout(ime, WM_IME_CONTROL, IMC_SETOPENSTATUS, usize::from(native), 80);
+    if opened.is_none() { return SwitchOutcome::DeliveryUnknown; }
+    if native {
+        let Some(mode) = send_message_timeout(ime, WM_IME_CONTROL, crate::win_ctx::IMC_GETCONVERSIONMODE, 0, 80) else {
+            return SwitchOutcome::DeliveryUnknown;
+        };
+        let target = native_conversion_mode(mode);
+        if send_message_timeout(ime, WM_IME_CONTROL, IMC_SETCONVERSIONMODE, target, 80).is_none() {
+            return SwitchOutcome::DeliveryUnknown;
         }
-    })
+    }
+    SwitchOutcome::GenericSent
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{same_foreground_context, supports_chinese_layout, target_is_native, toggle_needed, AutoSwitcher};
-    use crate::ime_detector::LangCode;
+    use super::{native_conversion_mode, same_foreground_context, supports_chinese_layout, switch_key, target_is_native, AutoSwitcher};
     use crate::win_ctx::ForegroundSnapshot;
     use windows::Win32::Foundation::HWND;
 
@@ -204,6 +147,12 @@ mod tests {
     }
 
     #[test]
+    fn native_mode_sets_only_native_bit() {
+        assert_eq!(native_conversion_mode(0b1010), 0b1011);
+        assert_eq!(native_conversion_mode(0b1111), 0b1111);
+    }
+
+    #[test]
     fn nova_pending_context_ignores_child_focus_but_tracks_top_window() {
         let mut expected = snapshot("qq.exe", 0x004);
         expected.fore = HWND(10usize as *mut _);
@@ -215,35 +164,6 @@ mod tests {
         assert!(same_foreground_context(&expected, &current));
         current.fore = HWND(12usize as *mut _);
         assert!(!same_foreground_context(&expected, &current));
-    }
-
-    #[test]
-    fn nova_results_are_unconfirmed_or_unknown_and_never_fallback() {
-        use super::{nova_outcome, nova_control::NovaControlResult as Result, SwitchOutcome};
-        assert_eq!(nova_outcome(Result::DeliveredUnconfirmed), SwitchOutcome::NovaDeliveredUnconfirmed);
-        assert_eq!(nova_outcome(Result::TimedOutOrFailed), SwitchOutcome::DeliveryUnknown);
-        assert_eq!(nova_outcome(Result::CancelledBeforeSend), SwitchOutcome::CancelledBeforeSend);
-        assert_eq!(nova_outcome(Result::UnavailableBeforeSend), SwitchOutcome::UnavailableBeforeSend);
-        assert_eq!(nova_outcome(Result::ContextChangedAfterSend), SwitchOutcome::DeliveryUnknown);
-    }
-
-    #[test]
-    fn stale_activity_prevents_send_and_sender_runs_once() {
-        use super::{dispatch_if_valid, SwitchOutcome};
-        use std::cell::Cell;
-        let calls = Cell::new(0);
-        assert_eq!(dispatch_if_valid(|| false, || { calls.set(calls.get() + 1); SwitchOutcome::NovaDeliveredUnconfirmed }), SwitchOutcome::CancelledBeforeSend);
-        assert_eq!(calls.get(), 0);
-        assert_eq!(dispatch_if_valid(|| true, || { calls.set(calls.get() + 1); SwitchOutcome::NovaDeliveredUnconfirmed }), SwitchOutcome::NovaDeliveredUnconfirmed);
-        assert_eq!(calls.get(), 1);
-    }
-
-    #[test]
-    fn toggle_only_when_target_differs() {
-        assert!(toggle_needed(true, LangCode::EN));
-        assert!(!toggle_needed(true, LangCode::ZH));
-        assert!(!toggle_needed(false, LangCode::EN));
-        assert!(toggle_needed(false, LangCode::ZH));
     }
 
     #[test]
@@ -260,6 +180,14 @@ mod tests {
         assert!(!supports_chinese_layout(0x009));
         assert!(!supports_chinese_layout(0x011));
         assert!(!supports_chinese_layout(0x012));
+    }
+
+    #[test]
+    fn switch_key_distinguishes_hkls_with_the_same_language_id() {
+        let app = snapshot("editor.exe", 0x004);
+        let first = switch_key(&app, 0x0000_0404, 1).unwrap();
+        let second = switch_key(&app, 0x0000_0804, 1).unwrap();
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -312,19 +240,6 @@ mod tests {
     }
 
     #[test]
-    fn successful_decision_does_not_override_manual_changes() {
-        let mut state = AutoSwitcher::new();
-        let app = snapshot("editor.exe", 4);
-        let focus = Some(HWND(2usize as *mut _));
-        assert!(state.update(Some(&app), true, false, true, 1, 0, focus, 0).is_some());
-        // The observed language can change manually; it is not a decision key.
-        assert!(toggle_needed(true, LangCode::EN));
-        assert!(state.update(Some(&app), true, false, true, 1, 0, focus, 0).is_none());
-        assert!(state.update(Some(&app), false, false, true, 1, 0, focus, 0).is_none());
-        assert!(state.update(Some(&app), true, false, true, 1, 0, focus, 0).is_some());
-    }
-
-    #[test]
     fn foreground_and_rule_changes_trigger_once() {
         let mut state = AutoSwitcher::new();
         let default_app = snapshot("default.exe", 0x004);
@@ -355,12 +270,9 @@ mod tests {
                 .map(|v| v.0),
             Some(true)
         );
-        assert_eq!(
-            state
-                .update(Some(&other_layout), true, true, false, 2, 0, None, 0)
-                .map(|v| v.0),
-            Some(true)
-        );
+        assert!(state
+            .update(Some(&other_layout), true, true, false, 2, 0, None, 0)
+            .is_none());
         assert!(state
             .update(Some(&matched_app), false, true, false, 2, 0, None, 0)
             .is_none());

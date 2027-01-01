@@ -82,13 +82,10 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 
 - **语言探测两层解耦**：先由 `GetKeyboardLayout` + `GetLocaleInfoW(LOCALE_SISO639LANGNAME)` 取 ISO 639-1 语言码（`ImeTracker` 缓存布局并做连续超时防抖）；对中日韩（`zh`/`ja`/`ko`）等 IME 布局再经 `ImmGetDefaultIMEWnd` + `WM_IME_CONTROL`（`IMC_GETOPENSTATUS` / `IMC_GETCONVERSIONMODE`）以 `IME_CMODE_NATIVE` 区分原生输入态与英文态（英文态统一归为 `en`）。`open==0` 默认判英文以兼容微信假镜像；但若 open 持续为 0 期间观测到 NATIVE 位翻转（小狼毫类 IME），则转为按 `conv` 判定，直到 open 恢复为 1 或切换窗口/布局后重置。
 - **自动切换规则**：`[autoswitch] default_state` 只允许 `zh` / `en`，默认 `zh`；空 `match` 表示所有前台程序使用默认状态，命中 `match` 的程序使用相反状态。按前台 exe、输入布局或规则代数变化触发一次，不按 `100ms` 轮询反复覆盖手动切换。自动写入仅针对中文主语言布局 `0x004`；英文布局保持英文，日/韩等其他布局不改写。
-- **切换实测约束**：
-  - 中文布局切中文需将 `open = 1` 与 `conv = NATIVE` **同时压入**（新版微软拼音会忽略单发）。
-  - 切英文仅压 `open = 0`（微信英文态下 `conv` 为 CUAS 假镜像）。
 - **切换方式（`[autoswitch] method`）**：
-  - `"ime"`（默认）：按上述规则对默认 IME 窗口下发 `WM_IME_CONTROL`。
-  - `"shift"` / `"ctrl_space"`：模拟一次 Shift 或 Ctrl+空格 按下+抬起翻转中英文，用于只响应这些按键的输入法（如豆包）。按键是翻转而非置位，必须先比对本拍探测到的语言与目标是否一致，已处于目标态则不发。
-  - 鼠标点击换焦点时左键可能尚未松开，此时注入按键会被应用当作 Shift/Ctrl+Click；检测线程把切换任务挂到左键松开后执行。左键状态由 Raw Input 监听线程维护，挂起任务在该线程收到松开事件时取出并在锁外执行（投递瞬间另以 `GetAsyncKeyState` 复核物理按键，不依赖 Raw Input 消息先后）。执行前会重新确认焦点未变并重新探测真实中英态，避免按住期间焦点或语言变化后翻错方向。仅当自动切换开启且方式为按键翻转时才解析 Raw Input 鼠标按钮，其余时候在 `GetRawInputData` 之前返回，避免为每个输入事件增加解码开销。
+  - `"ime"`（默认）：通用 IME 路径，按目标调用 `WM_IME_CONTROL`；请求发送后状态保持未知，直到第一次新鲜 WM readback，并记录实际不匹配。
+  - `"nova"`：使用 `nova_control` 官方 bounded named-pipe API 读取/设置 Nova active/last session 的 Rime `ascii_mode`。SET 返回的实际模式是唯一确认来源；None/error 保持未知，不从 WM 镜像或 `open == 0` 推断英文，不重试或回退。每次 I/O timeout 为 180ms。
+  - 两种方式共用同一自动切换决策和 80ms 稳定焦点 pending；同一窗口内焦点代数变化会重新计时 80ms。若 Caps Lock 开启，发送中英写入前先单独发送一次 CapsLock 解除大写；若无法关闭，则取消本次中英写入。
 
 ### 4. 配置与多屏 DPI
 
@@ -103,7 +100,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 - **关闭语义**：用户 Alt+F4 / 关闭按钮 / Esc 默认仅隐藏，进程常驻，托盘可再唤出；宿主退出时向其存活窗口投递携带魔数 `HOST_QUIT_WPARAM` 的 `WM_CLOSE`，设置窗据此真正退出。若宿主已不在（`Local\ime_indicator_instance` 不可打开），关闭即退出——没有托盘入口可以唤回。
 - **IPC（`WM_COPYDATA`）**：`PreviewToml`（内存预览）、`ReloadDisk`（从磁盘重载）、`RestartHost`、`RestartHostElevated`（宿主侧触发 UAC）。设置窗 HWND 发布到 `Local\ime_indicator_settings_hwnd` 供置前/显隐/退出关闭查询。命令用 `SendMessageTimeoutW`（1s 超时），返回 `Sent` / `HostNotFound` / `SendRejected` 三态；提权宿主会因 UIPI 拒绝低权限设置窗的消息，界面须区分提示。
 - **配置草稿同步（`gui/sync.rs`）**：设置窗持有 `draft` 与 `initial`。离散修改（开关、增删项、选项）立即 `save_config` 落盘并通知宿主；连续修改（滑块、数字框、调色盘、舞台拖拽）30ms 节流发 `PreviewToml`，停止 350ms 后防抖落盘。窗口隐藏/退出前 `flush_if_dirty`，保证不丢改动。侧栏底部显示「已保存 / 预览中」并可在有改动时一键还原。
-- **页面**：`gui/pages/` 下为「指示器」（文本 caret 预览、语言色表、大小/偏移）、「自动切换」（开关、默认中/英状态、动态命名的反向例外名单；切换方式卡暂时隐藏但配置与执行逻辑保留）、「探测规则」（按 exe 定制光标探测方法顺序 + `ime_comp` 注入名单）、「系统」（开机自启、托盘、语言、日志级别、采样间隔、重启宿主）、「关于」（更新、使用说明、友链）。页面只产出 `PageChange` / `PageOutcome`，不直接碰 IPC。
+- **页面**：`gui/pages/` 下为「指示器」（文本 caret 预览、语言色表、大小/偏移）、「自动切换」（开关、默认中/英状态、动态命名的反向例外名单及 `ime` / `nova` 方法）、「探测规则」（按 exe 定制光标探测方法顺序 + `ime_comp` 注入名单）、「系统」（开机自启、托盘、语言、日志级别、采样间隔、重启宿主）、「关于」（更新、使用说明、友链）。页面只产出 `PageChange` / `PageOutcome`，不直接碰 IPC。
 - **拖动拾取（`gui/picker.rs`）**：`SetCapture` 主窗 → 每 16ms `GetCursorPos` → `WindowFromPoint` → 跳过自身进程与 DWM cloaked 幽灵窗 → `GetAncestor(GA_ROOT)` → 解析 exe 名 → cpui 叠加窗画描边与信息（不在目标窗口 DC 上落笔）。松手按发起拾取的输入框写回，Esc 取消。
 - **窗口外壳（`gui/win_frame.rs`）**：cpui/winit 无边框窗口 + Win32 轻量子类化处理 `WM_NCCALCSIZE` / `WM_NCHITTEST`（边缘缩放、标题栏拖动、最小化/最大化/关闭按钮），并同步 DWM 圆角与暗色模式。主窗依赖 `WS_CAPTION` 识别，不能取「线程内首个可见窗口」——会命中 winit 内部消息窗。
 - **自动更新（`updater.rs`）**：请求 GitHub `releases/latest`，直连失败回退 `gh-proxy.org`；只接受以 `.exe` 结尾的 release 资产。下载到 `<exe>.new`，把当前 exe 改名为 `<exe>.old*`，再把新文件改名为当前 exe；下次启动 `cleanup_old_exe` 清理旧备份。下载完成由「关于」页通知宿主重启。
