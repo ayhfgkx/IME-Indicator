@@ -168,10 +168,9 @@ fn transact(command: u32, wparam: u32, lparam: u32) -> Result<u32, NovaIpcError>
         Err(error) => {
             let code = win32_code(&error);
             if code == 231 {
-                if let Err(wait_error) =
-                    unsafe { WaitNamedPipeW(PCWSTR(path.as_ptr()), BUSY_WAIT_MS) }
-                {
-                    return Err(NovaIpcError::PipeUnavailable(win32_code(&wait_error)));
+                let waited = unsafe { WaitNamedPipeW(PCWSTR(path.as_ptr()), BUSY_WAIT_MS) };
+                if waited.0 == 0 {
+                    return Err(NovaIpcError::PipeUnavailable(unsafe { GetLastError().0 }));
                 }
                 unsafe {
                     CreateFileW(
@@ -230,7 +229,7 @@ fn overlapped_exact(
             }
         };
         if io_result.is_err() {
-            let code = GetLastError().0;
+            let code = unsafe { GetLastError().0 };
             if code != 997 {
                 unsafe { CloseHandle(event) }.ok();
                 return Err(NovaIpcError::IoError(code));
@@ -251,7 +250,7 @@ fn overlapped_exact(
             return Err(NovaIpcError::IoTimeout);
         }
         if wait != WAIT_OBJECT_0 {
-            let code = GetLastError().0;
+            let code = unsafe { GetLastError().0 };
             unsafe { CancelIoEx(pipe, Some(&operation.overlapped)) };
             let settled = unsafe { WaitForSingleObject(event, CANCEL_SETTLE_MS) } == WAIT_OBJECT_0;
             if settled {
