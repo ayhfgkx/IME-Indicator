@@ -11,10 +11,10 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetOverlappedResult, ReadFile, WaitNamedPipeW, WriteFile, FILE_FLAG_OVERLAPPED,
-    OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING,
 };
-use windows::Win32::System::IO::{CancelIoEx, OVERLAPPED};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 const GET_ASCII_MODE: u32 = 0x8013;
@@ -156,7 +156,7 @@ fn transact(command: u32, wparam: u32, lparam: u32) -> Result<u32, NovaIpcError>
         CreateFileW(
             PCWSTR(path.as_ptr()),
             0x8000_0000 | 0x4000_0000,
-            0,
+            FILE_SHARE_MODE(0),
             None,
             OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED,
@@ -177,7 +177,7 @@ fn transact(command: u32, wparam: u32, lparam: u32) -> Result<u32, NovaIpcError>
                     CreateFileW(
                         PCWSTR(path.as_ptr()),
                         0x8000_0000 | 0x4000_0000,
-                        0,
+                        FILE_SHARE_MODE(0),
                         None,
                         OPEN_EXISTING,
                         FILE_FLAG_OVERLAPPED,
@@ -192,11 +192,11 @@ fn transact(command: u32, wparam: u32, lparam: u32) -> Result<u32, NovaIpcError>
     };
     let _pipe = Handle(pipe);
     let deadline = Instant::now() + IO_TIMEOUT;
-    let request = encode_packet(command, wparam, lparam);
+    let mut request = encode_packet(command, wparam, lparam);
     // Nova's PipeChannel::Transact replies with the configured Res type (DWORD),
     // not another PipeMessage. Reading 12 bytes here would wait for bytes that never arrive.
     let mut response = [0u8; 4];
-    overlapped_exact(pipe, request, true, deadline)?;
+    overlapped_exact(pipe, &mut request, true, deadline)?;
     overlapped_exact(pipe, &mut response, false, deadline)?;
     let reply = u32::from_le_bytes(response);
     Ok(reply)
@@ -224,9 +224,9 @@ fn overlapped_exact(
         });
         let io_result = unsafe {
             if write {
-                WriteFile(pipe, &operation.buffer, None, Some(&mut operation.overlapped))
+                WriteFile(pipe, Some(operation.buffer.as_slice()), None, Some(&mut operation.overlapped))
             } else {
-                ReadFile(pipe, &mut operation.buffer, None, Some(&mut operation.overlapped))
+                ReadFile(pipe, Some(operation.buffer.as_mut_slice()), None, Some(&mut operation.overlapped))
             }
         };
         if io_result.is_err() {

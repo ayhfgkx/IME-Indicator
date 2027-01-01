@@ -109,14 +109,14 @@ fn native_conversion_mode(current: usize) -> usize { current | IME_CMODE_NATIVE 
 pub fn apply_generic_ime(ctx: &ForegroundSnapshot, native: bool) -> SwitchOutcome {
     let ime = ctx.default_ime_wnd();
     if ime == HWND::default() { return SwitchOutcome::UnavailableBeforeSend; }
-    let opened = send_message_timeout(ime, WM_IME_CONTROL, IMC_SETOPENSTATUS, usize::from(native), 80);
+    let opened = send_message_timeout(ime, WM_IME_CONTROL, IMC_SETOPENSTATUS, if native { 1 } else { 0 }, 80);
     if opened.is_none() { return SwitchOutcome::DeliveryUnknown; }
     if native {
         let Some(mode) = send_message_timeout(ime, WM_IME_CONTROL, crate::win_ctx::IMC_GETCONVERSIONMODE, 0, 80) else {
             return SwitchOutcome::DeliveryUnknown;
         };
         let target = native_conversion_mode(mode);
-        if send_message_timeout(ime, WM_IME_CONTROL, IMC_SETCONVERSIONMODE, target, 80).is_none() {
+        if send_message_timeout(ime, WM_IME_CONTROL, IMC_SETCONVERSIONMODE, target as isize, 80).is_none() {
             return SwitchOutcome::DeliveryUnknown;
         }
     }

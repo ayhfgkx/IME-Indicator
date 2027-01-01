@@ -444,7 +444,6 @@ impl DetectorWorker {
             }
             self.caret_overlay.set_visible(false);
         }
-        let decision_generation = self.monitor.activity_generation();
         let auto = self.shared.auto_switch.load(Ordering::SeqCst);
         let is_nova = cfg.autoswitch.method == SwitchMethod::Nova;
         let wm_lang = if is_nova { self.ime_detector.cached_lang().unwrap_or(self.current_lang) } else { self.ime_detector.detect(snap.as_ref()) };
