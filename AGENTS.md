@@ -86,6 +86,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
   - `"ime"`（默认）：通用 IME 路径，按目标调用 `WM_IME_CONTROL`；请求发送后状态保持未知，直到第一次新鲜 WM readback，并记录实际不匹配。
   - `"nova"`：使用 `nova_control` 官方 bounded named-pipe API 读取/设置 Nova active/last session 的 Rime `ascii_mode`。SET 返回的实际模式是唯一确认来源；None/error 保持未知，不从 WM 镜像或 `open == 0` 推断英文，不重试或回退。每次 I/O timeout 为 180ms。
   - 两种方式共用同一自动切换决策和 80ms 稳定焦点 pending；同一窗口内焦点代数变化会重新计时 80ms。若 Caps Lock 开启，发送中英写入前先单独发送一次 CapsLock 解除大写；若无法关闭，则取消本次中英写入。
+  - `DetectorWorker` 按小写 exe 在进程内记忆已知状态；切换 `ime`/`nova` 时必须清空旧方法记忆，让新方法首轮按 `default_state/match` 决策。
 
 ### 4. 配置与多屏 DPI
 

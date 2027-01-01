@@ -387,6 +387,12 @@ impl DetectorWorker {
 
         let cfg = &self.watcher.cfg;
         if old_method != cfg.autoswitch.method {
+            // A mode learned through the old API must not override the new method's
+            // configured default on the first foreground decision.
+            self.app_states.clear();
+            self.visited_apps.clear();
+            self.switcher = AutoSwitcher::new();
+            debug!("[ime_switcher] method changed; cleared per-exe runtime state memory");
             self.nova_cache = None;
             self.nova_last_get = None;
             self.ime_detector = ImeDetector::new();
