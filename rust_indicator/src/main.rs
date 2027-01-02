@@ -616,7 +616,8 @@ impl DetectorWorker {
                 (wm_lang, self.ime_detector.is_known() && !self.ime_state_unconfirmed)
             }
             SwitchMethod::Nova => {
-                let fresh = self.nova_cache.filter(|cache| cache.generation == nova_generation && cache.timestamp.elapsed() <= Duration::from_millis(500));
+                let fresh = self.nova_cache.filter(|cache| cache.generation == nova_generation
+                    && (self.nova_broadcast_seen || cache.timestamp.elapsed() <= Duration::from_millis(500)));
                 let get_due = self.nova_last_get.is_none_or(|(generation, at)| generation != nova_generation || at.elapsed() >= Duration::from_millis(100));
                 let polling_allowed = !self.nova_broadcast_seen || self.nova_cache.is_none();
                 if !self.nova_busy && get_due && nova_set_reply.is_none() && !defer_nova_get_for_switch && polling_allowed {

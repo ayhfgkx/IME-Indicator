@@ -206,6 +206,7 @@ impl CaretDetector {
 
         // 单拍内缓存 UIA 焦点元素，避免 uia_selection / uia_empty_edit / 只读门控重复跨进程查找
         let mut cached_focus: Option<Option<IUIAutomationElement>> = None;
+        let mut popup_anchor_candidate = None;
 
         for &method in methods {
             let started = Instant::now();
@@ -226,6 +227,10 @@ impl CaretDetector {
                 started,
                 || format!("来源={} 命中={}", method.as_str(), pos.is_some()),
             );
+            if method == DetectionSource::UiaEmptyEdit {
+                popup_anchor_candidate = pos.or(popup_anchor_candidate);
+                continue;
+            }
             if let Some(pos) = pos {
                 self.last_gui_hold = (method == DetectionSource::GuiInfo)
                     .then_some((snap.focus_hwnd, pos));
@@ -255,7 +260,9 @@ impl CaretDetector {
             };
         }
 
-        let popup_anchor = if cached_focus.is_some() {
+        let popup_anchor = if popup_anchor_candidate.is_some() {
+            popup_anchor_candidate
+        } else if cached_focus.is_some() {
             self.get_popup_anchor_via_uia_edit(snap, &mut cached_focus)
         } else {
             None
