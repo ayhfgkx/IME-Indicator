@@ -17,15 +17,15 @@ use crate::win_ctx::ForegroundSnapshot;
 const CHINESE_PRIMARY_LANG: u16 = 0x004;
 
 /// 每次前台程序、输入布局或规则配置变化时只决策一次。
+/// 编辑控件焦点、caret 探测和键盘快捷键不触发 SET。
 pub struct AutoSwitcher {
     last_key: Option<(String, usize, u16, u64)>,
-    covered_focus: bool,
 }
 
 impl AutoSwitcher {
-    pub const fn new() -> Self { Self { last_key: None, covered_focus: false } }
+    pub const fn new() -> Self { Self { last_key: None } }
 
-    pub fn update<'a>(&mut self, snap: Option<&'a ForegroundSnapshot>, enabled: bool, matched: bool, default_is_zh: bool, rule_generation: u64, _focus_generation: u64, editable_focus: Option<HWND>, _activity_generation: u64) -> Option<(bool, &'a ForegroundSnapshot)> {
+    pub fn update<'a>(&mut self, snap: Option<&'a ForegroundSnapshot>, enabled: bool, matched: bool, default_is_zh: bool, rule_generation: u64, _focus_generation: u64, _editable_focus: Option<HWND>, _activity_generation: u64) -> Option<(bool, &'a ForegroundSnapshot)> {
         if !enabled { *self = Self::new(); return None; }
         let ctx = snap?;
         if !supports_chinese_layout(ctx.primary_lang) {
@@ -33,16 +33,10 @@ impl AutoSwitcher {
             return None;
         }
         let key = switch_key(ctx, current_keyboard_layout(ctx.tid), rule_generation)?;
-        let entered = editable_focus.is_some() && !self.covered_focus;
         let changed = self.last_key.as_ref() != Some(&key);
         self.last_key = Some(key);
-        if changed {
-            self.covered_focus = editable_focus.is_some() || ctx.focus_hwnd != HWND::default();
-        } else {
-            self.covered_focus |= editable_focus.is_some();
-        }
-        if !changed && !entered { return None; }
-        debug!("[ime_switcher] 决策 前台=0x{:x} 可编辑焦点={editable_focus:?} 前台或规则变化={changed} 初次进入编辑焦点={entered}", ctx.fore.0 as usize);
+        if !changed { return None; }
+        debug!("[ime_switcher] 决策 前台=0x{:x} 前台/布局/规则变化=true", ctx.fore.0 as usize);
         Some((target_is_native(default_is_zh, matched), ctx))
     }
 
@@ -223,7 +217,7 @@ mod tests {
         let second = HWND(2usize as *mut _);
         app.fore = HWND(10usize as *mut _);
         assert!(state.update(Some(&app), true, false, true, 1, 0, None, 0).is_some());
-        assert!(state.update(Some(&app), true, false, true, 1, 0, Some(first), 0).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, 0, Some(first), 0).is_none());
         assert!(state.update(Some(&app), true, false, true, 1, 0, Some(first), 0).is_none());
         // A missed caret sample and a different input control stay within the same exe.
         assert!(state.update(Some(&app), true, false, true, 1, 0, None, 0).is_none());
@@ -236,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_covers_late_hit_but_not_another_edit_control() {
+    fn editable_focus_changes_never_repeat_switches() {
         let mut state = AutoSwitcher::new();
         let mut app = snapshot("editor.exe", 4);
         app.focus_hwnd = HWND(1usize as *mut _);

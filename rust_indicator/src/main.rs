@@ -296,6 +296,15 @@ struct NovaCache {
     mode: NovaMode,
 }
 
+#[derive(Clone, Copy)]
+struct PendingNovaBroadcast {
+    seq: u64,
+    generation: u64,
+    due: Instant,
+    mode: NovaMode,
+    session: u32,
+}
+
 struct DetectorWorker {
     shared: Arc<SharedState>,
     monitor: Arc<ActivityMonitor>,
@@ -332,6 +341,7 @@ struct DetectorWorker {
     nova_broadcast_seq_seen: u64,
     nova_broadcast_floor: u64,
     nova_broadcast_seen: bool,
+    nova_broadcast_pending: Option<PendingNovaBroadcast>,
     app_states: HashMap<String, bool>,
     visited_apps: HashSet<String>,
 }
@@ -396,6 +406,7 @@ impl DetectorWorker {
             nova_broadcast_seq_seen: 0,
             nova_broadcast_floor: 0,
             nova_broadcast_seen: false,
+            nova_broadcast_pending: None,
             app_states: HashMap::new(),
             visited_apps: HashSet::new(),
         }
@@ -421,6 +432,7 @@ impl DetectorWorker {
             self.nova_last_get = None;
             self.nova_set_context = None;
             self.nova_broadcast_seen = false;
+            self.nova_broadcast_pending = None;
             self.ime_detector = ImeDetector::new();
             self.pending_switch = None;
             self.ime_state_unconfirmed = true;
@@ -566,37 +578,56 @@ impl DetectorWorker {
                     debug!("[nova] registered active/last mode broadcasts detected; polling fallback disabled");
                 }
                 self.nova_broadcast_seen = true;
-                let timestamp = Instant::now();
                 match broadcast_mode {
                     1 | 2 => {
                         let mode = if broadcast_mode == 1 { NovaMode::Chinese } else { NovaMode::English };
-                        self.nova_cache = Some(NovaCache { generation: nova_generation, timestamp, mode });
-                        self.nova_last_get = Some((nova_generation, timestamp));
-                        self.current_lang = nova_mode_lang(mode);
-                        self.ime_state_unconfirmed = false;
-                        self.ime_detail = format!("Nova active/last broadcast：{mode:?}");
-                        let set_app = self.nova_set_context.as_ref()
-                            .filter(|context| context.config_generation == self.watcher.last_gen
-                                && snap.as_ref().is_some_and(|current| ime_switcher::same_app_context(&context.snapshot, current)))
-                            .and_then(|context| context.snapshot.exe.as_deref())
-                            .map(str::to_lowercase);
-                        if let Some(key) = set_app {
-                            self.app_states.insert(key, mode == NovaMode::Chinese);
-                        } else if self.nova_set_context.is_none() && self.pending_switch.is_none()
-                            && let Some(key) = app_key.as_ref()
-                            && (self.app_states.contains_key(key) || self.visited_apps.contains(key) || !auto)
-                        {
-                            self.app_states.insert(key.clone(), mode == NovaMode::Chinese);
-                        }
-                        debug!("[nova] broadcast received active/last mode={mode:?} session={broadcast_session}");
+                        self.nova_broadcast_pending = Some(PendingNovaBroadcast {
+                            seq: broadcast_seq,
+                            generation: nova_generation,
+                            due: Instant::now() + Duration::from_millis(100),
+                            mode,
+                            session: broadcast_session,
+                        });
+                        debug!("[nova] broadcast queued for stability mode={mode:?} session={broadcast_session} delay_ms=100");
                     }
                     _ => {
+                        self.nova_broadcast_pending = None;
                         self.nova_cache = None;
                         self.ime_state_unconfirmed = true;
                         self.ime_detail = "Nova broadcast reported unknown mode".into();
                         debug!("[nova] broadcast received unknown mode session={broadcast_session}");
                     }
                 }
+            }
+        }
+        let latest_broadcast_seq = self.shared.nova_broadcast_seq.load(Ordering::Acquire);
+        if is_nova && let Some(pending) = self.nova_broadcast_pending {
+            if pending.generation != nova_generation {
+                self.nova_broadcast_pending = None;
+                debug!("[nova] discarded delayed broadcast after app/layout change session={}", pending.session);
+            } else if pending.seq == latest_broadcast_seq && Instant::now() >= pending.due {
+                self.nova_broadcast_pending = None;
+                let timestamp = Instant::now();
+                let mode = pending.mode;
+                self.nova_cache = Some(NovaCache { generation: nova_generation, timestamp, mode });
+                self.nova_last_get = Some((nova_generation, timestamp));
+                self.current_lang = nova_mode_lang(mode);
+                self.ime_state_unconfirmed = false;
+                self.ime_detail = format!("Nova active/last broadcast：{mode:?}");
+                let set_app = self.nova_set_context.as_ref()
+                    .filter(|context| context.config_generation == self.watcher.last_gen
+                        && snap.as_ref().is_some_and(|current| ime_switcher::same_app_context(&context.snapshot, current)))
+                    .and_then(|context| context.snapshot.exe.as_deref())
+                    .map(str::to_lowercase);
+                if let Some(key) = set_app {
+                    self.app_states.insert(key, mode == NovaMode::Chinese);
+                } else if self.nova_set_context.is_none() && self.pending_switch.is_none()
+                    && let Some(key) = app_key.as_ref()
+                    && (self.app_states.contains_key(key) || self.visited_apps.contains(key) || !auto)
+                {
+                    self.app_states.insert(key.clone(), mode == NovaMode::Chinese);
+                }
+                debug!("[nova] broadcast stable mode={mode:?} session={} after 100ms", pending.session);
             }
         }
         if !is_nova {
@@ -619,7 +650,9 @@ impl DetectorWorker {
                 let fresh = self.nova_cache.filter(|cache| cache.generation == nova_generation
                     && (self.nova_broadcast_seen || cache.timestamp.elapsed() <= Duration::from_millis(500)));
                 let get_due = self.nova_last_get.is_none_or(|(generation, at)| generation != nova_generation || at.elapsed() >= Duration::from_millis(100));
-                let polling_allowed = !self.nova_broadcast_seen || self.nova_cache.is_none();
+                let cache_current = self.nova_cache.is_some_and(|cache| cache.generation == nova_generation);
+                let polling_allowed = !self.nova_broadcast_seen
+                    || (!cache_current && self.nova_broadcast_pending.is_none());
                 if !self.nova_busy && get_due && nova_set_reply.is_none() && !defer_nova_get_for_switch && polling_allowed {
                     self.nova_request_id = self.nova_request_id.wrapping_add(1);
                     self.nova_busy = self.nova.submit(self.nova_request_id, nova_generation, focus_generation, NovaOperation::Get);
@@ -1166,10 +1199,11 @@ fn caret_probe_args<'a>(
         DetectionSource::ImeComp,
         DetectionSource::UiaEmptyEdit,
     ];
-    const ALMA_FAST: [DetectionSource; 4] = [
+    const ALMA_FAST: [DetectionSource; 5] = [
         DetectionSource::GuiInfo,
         DetectionSource::MsaaCaret,
         DetectionSource::ImeComp,
+        DetectionSource::UiaSelection,
         DetectionSource::UiaEmptyEdit,
     ];
     const CHROME_FAST: [DetectionSource; 2] = [
@@ -1342,8 +1376,8 @@ mod popup_signature_tests {
         let (methods, allowed) = super::caret_probe_args(&cfg, Some(&snap("ALMA.EXE")));
         assert!(allowed);
         assert_eq!(methods[2], crate::caret_detector::DetectionSource::ImeComp);
-        assert_eq!(methods[3], crate::caret_detector::DetectionSource::UiaEmptyEdit);
-        assert!(!methods.contains(&crate::caret_detector::DetectionSource::UiaSelection));
+        assert_eq!(methods[3], crate::caret_detector::DetectionSource::UiaSelection);
+        assert_eq!(methods[4], crate::caret_detector::DetectionSource::UiaEmptyEdit);
 
         cfg.ime_comp.exclude.push("alma.exe".into());
         let (methods, allowed) = super::caret_probe_args(&cfg, Some(&snap("alma.exe")));
