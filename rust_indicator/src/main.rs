@@ -267,16 +267,16 @@ struct PendingSwitch {
     target: bool,
     snapshot: ForegroundSnapshot,
     config_generation: u64,
-    focus_generation: u64,
     keyboard_layout: usize,
     due: Instant,
     created: Instant,
+    retry_count: u8,
+    suppress_stale_nova: bool,
 }
 
 #[derive(Clone, Copy)]
 struct NovaCache {
     generation: u64,
-    focus_generation: u64,
     timestamp: Instant,
     mode: NovaMode,
 }
@@ -312,7 +312,8 @@ struct DetectorWorker {
     nova_busy: bool,
     nova_request_id: u64,
     nova_cache: Option<NovaCache>,
-    nova_last_get: Option<(u64, u64, Instant)>,
+    nova_last_get: Option<(u64, Instant)>,
+    nova_set_context: Option<PendingSwitch>,
     app_states: HashMap<String, bool>,
     visited_apps: HashSet<String>,
 }
@@ -372,6 +373,7 @@ impl DetectorWorker {
             nova_request_id: 0,
             nova_cache: None,
             nova_last_get: None,
+            nova_set_context: None,
             app_states: HashMap::new(),
             visited_apps: HashSet::new(),
         }
@@ -395,6 +397,7 @@ impl DetectorWorker {
             debug!("[ime_switcher] method changed; cleared per-exe runtime state memory");
             self.nova_cache = None;
             self.nova_last_get = None;
+            self.nova_set_context = None;
             self.ime_detector = ImeDetector::new();
             self.pending_switch = None;
             self.ime_state_unconfirmed = true;
@@ -421,6 +424,23 @@ impl DetectorWorker {
             // Turning repeat mode off stops future re-entry reminders but leaves a current popup alone.
             self.popup_editable_focus = None;
         }
+    }
+
+    fn schedule_nova_retry_once(&mut self, mut pending: PendingSwitch, now: Instant) {
+        if pending.retry_count != 0 || self.pending_switch.is_some()
+            || self.watcher.cfg.autoswitch.method != SwitchMethod::Nova
+            || !self.shared.auto_switch.load(Ordering::SeqCst)
+            || pending.config_generation != self.watcher.last_gen
+            || !ForegroundSnapshot::capture().as_ref()
+                .is_some_and(|current| ime_switcher::same_foreground_context(&pending.snapshot, current))
+        {
+            return;
+        }
+        pending.retry_count = 1;
+        pending.created = now;
+        pending.due = now + Duration::from_millis(100);
+        debug!("[nova] SET unknown; retrying once in 100ms app={}", pending.snapshot.exe.as_deref().unwrap_or("?"));
+        self.pending_switch = Some(pending);
     }
 
     /// A 段（100ms）：更新语言状态、自动切换与 caret 悬浮窗显隐
@@ -468,41 +488,54 @@ impl DetectorWorker {
             self.watcher.last_gen.hash(&mut hasher);
             hasher.finish()
         };
-        // SET replies require both captured window/layout and focus generations.
-        if snap.is_some() && focus_generation != self.caret_focus_generation {
-            self.nova_last_get = None;
-        }
+        // ID 0 is scoped to the top-level active/last session; child focus changes
+        // do not invalidate a GET or SET reply for the same foreground window.
         let mut nova_set_reply = None;
         while let Some(reply) = self.nova.poll() {
             self.nova_busy = false;
-            let generation_current = match reply.operation {
-                NovaOperation::Get => reply.generation == nova_generation,
-                NovaOperation::Set { .. } => reply.generation == nova_generation && reply.focus_generation == focus_generation,
-            };
+            let generation_current = reply.generation == nova_generation;
             if is_nova && generation_current {
                 match reply.operation {
                     NovaOperation::Get => match reply.result {
-                        Ok(Some(mode)) if reply.focus_generation == focus_generation => {
-                            self.nova_cache = Some(NovaCache { generation: reply.generation, focus_generation: reply.focus_generation, timestamp: Instant::now(), mode });
+                        Ok(Some(mode)) => {
+                            let changed = self.nova_cache.is_none_or(|cache| cache.mode != mode);
+                            self.nova_cache = Some(NovaCache { generation: reply.generation, timestamp: Instant::now(), mode });
                             self.ime_state_unconfirmed = false;
                             self.ime_detail = format!("Nova active/last ascii_mode：{mode:?}");
+                            if changed { debug!("[nova] GET confirmed active/last mode={mode:?}"); }
                         }
-                        Ok(None) if reply.focus_generation == focus_generation => {
+                        Ok(None) => {
                             self.nova_cache = None;
                             self.ime_state_unconfirmed = true;
                             self.ime_detail = "Nova active/last ascii_mode unavailable; status unknown".into();
+                            debug!("[nova] GET returned unknown (no active/last session mode)");
                         }
-                        Err(error) if reply.focus_generation == focus_generation => { self.nova_cache = None; self.ime_state_unconfirmed = true; self.ime_detail = format!("Nova ascii_mode 读取失败：{error:?}；状态未知"); }
-                        _ => {}
+                        Err(error) => {
+                            self.nova_cache = None;
+                            self.ime_state_unconfirmed = true;
+                            self.ime_detail = format!("Nova ascii_mode 读取失败：{error:?}；状态未知");
+                            debug!("[nova] GET failed: {error:?}");
+                        }
                     },
-                    NovaOperation::Set { target } => nova_set_reply = Some((target, reply.result)),
+                    NovaOperation::Set { target } => nova_set_reply = Some((target, reply.result, self.nova_set_context.take())),
                 }
+            } else {
+                if matches!(reply.operation, NovaOperation::Set { .. }) {
+                    self.nova_set_context = None;
+                }
+                debug!("[nova] discarded stale reply id={} operation={:?} request_generation={} current_generation={} request_focus={} current_focus={} method_nova={is_nova}",
+                    reply.id, reply.operation, reply.generation, nova_generation, reply.focus_generation, focus_generation);
             }
         }
         if !is_nova {
             self.nova_cache = None;
             self.nova_last_get = None;
         }
+        let defer_nova_get_for_switch = is_nova && auto
+            && snap.as_ref().is_some_and(|context| ime_switcher::supports_chinese_layout(context.primary_lang))
+            && (foreground_changed || focus_generation != self.caret_focus_generation
+                || self.pending_switch.is_some()
+                || app_key.as_ref().is_some_and(|key| !self.visited_apps.contains(key)));
         let (mut lang, mut state_known) = match cfg.autoswitch.method {
             SwitchMethod::Ime => {
                 if self.ime_state_unconfirmed && self.ime_detector.is_fresh() {
@@ -512,11 +545,11 @@ impl DetectorWorker {
             }
             SwitchMethod::Nova => {
                 let fresh = self.nova_cache.filter(|cache| cache.generation == nova_generation && cache.timestamp.elapsed() <= Duration::from_millis(500));
-                let get_due = self.nova_last_get.is_none_or(|(generation, get_focus, at)| generation != nova_generation || get_focus != focus_generation || at.elapsed() >= Duration::from_millis(250));
-                if !self.nova_busy && get_due && nova_set_reply.is_none() {
+                let get_due = self.nova_last_get.is_none_or(|(generation, at)| generation != nova_generation || at.elapsed() >= Duration::from_millis(250));
+                if !self.nova_busy && get_due && nova_set_reply.is_none() && !defer_nova_get_for_switch {
                     self.nova_request_id = self.nova_request_id.wrapping_add(1);
                     self.nova_busy = self.nova.submit(self.nova_request_id, nova_generation, focus_generation, NovaOperation::Get);
-                    if self.nova_busy { self.nova_last_get = Some((nova_generation, focus_generation, Instant::now())); }
+                    if self.nova_busy { self.nova_last_get = Some((nova_generation, Instant::now())); }
                 }
                 match fresh {
                     Some(cache) => {
@@ -532,33 +565,23 @@ impl DetectorWorker {
         };
         let mut caps = caps_lock_on();
         let mut due_switch_outcome = None;
-        if let Some(mut pending) = self.pending_switch.take() {
-            let current_focus_generation = self.monitor.focus_generation();
+        if let Some(pending) = self.pending_switch.take() {
             let live_snap = ForegroundSnapshot::capture();
             let context_valid = cfg.autoswitch.method == pending.method && auto
                 && pending.config_generation == self.watcher.last_gen
                 && ime_switcher::current_keyboard_layout(pending.snapshot.tid) == pending.keyboard_layout
                 && live_snap.as_ref().is_some_and(|current| ime_switcher::same_foreground_context(&pending.snapshot, current));
             if !context_valid {
-                debug!("[ime_switcher] pending switch cancelled before send reason=context-changed");
-            } else if pending.focus_generation != current_focus_generation {
-                pending.focus_generation = current_focus_generation;
-                pending.due = Instant::now() + Duration::from_millis(80);
-                debug!("[ime_switcher] same-window focus changed; settle window restarted delay_ms=80 method={:?}", pending.method);
-                self.pending_switch = Some(pending);
+                debug!("[ime_switcher] pending switch cancelled before send reason=context-changed app={}", pending.snapshot.exe.as_deref().unwrap_or("?"));
             } else if Instant::now() >= pending.due {
-                let still_current = pending.focus_generation == self.monitor.focus_generation()
-                    && ForegroundSnapshot::capture().as_ref()
-                        .is_some_and(|current| ime_switcher::same_foreground_context(&pending.snapshot, current));
-                if pending.method == SwitchMethod::Nova && pending.created.elapsed() > Duration::from_secs(1)
-                    && !self.nova_cache.is_some_and(|cache| cache.generation == nova_generation && cache.focus_generation == pending.focus_generation) {
-                    self.ime_state_unconfirmed = true;
-                    self.ime_detail = "Nova active/last session 不可用；取消待处理切换".into();
-                } else if pending.method == SwitchMethod::Nova && still_current {
-                    let session_available = self.nova_cache.is_some_and(|cache| cache.generation == nova_generation
-                        && cache.focus_generation == pending.focus_generation
-                        && pending.focus_generation == self.monitor.focus_generation());
-                    if !session_available {
+                let still_current = ForegroundSnapshot::capture().as_ref()
+                    .is_some_and(|current| ime_switcher::same_foreground_context(&pending.snapshot, current));
+                if pending.method == SwitchMethod::Nova && still_current {
+                    if pending.created.elapsed() > Duration::from_secs(2) {
+                        self.ime_state_unconfirmed = true;
+                        self.ime_detail = "Nova SET 请求队列不可用；状态未知".into();
+                        debug!("[nova] SET abandoned after queue remained unavailable for 2s");
+                    } else if self.nova_busy {
                         self.pending_switch = Some(pending);
                     } else if !ime_switcher::ensure_caps_lock_off() {
                         caps = caps_lock_on();
@@ -566,7 +589,7 @@ impl DetectorWorker {
                     } else {
                         caps = caps_lock_on();
                         self.nova_request_id = self.nova_request_id.wrapping_add(1);
-                        if self.nova.submit(self.nova_request_id, nova_generation, pending.focus_generation,
+                        if self.nova.submit(self.nova_request_id, nova_generation, self.monitor.focus_generation(),
                             NovaOperation::Set { target: if pending.target { NovaMode::Chinese } else { NovaMode::English } }) {
                             self.nova_busy = true;
                             self.nova_cache = None;
@@ -574,6 +597,8 @@ impl DetectorWorker {
                             self.ime_state_unconfirmed = true;
                             state_known = false;
                             self.ime_detail = "Nova active/last SET 等待读回".into();
+                            debug!("[nova] SET queued target={} app={}", if pending.target { "zh" } else { "en" }, pending.snapshot.exe.as_deref().unwrap_or("?"));
+                            self.nova_set_context = Some(pending);
                         } else {
                             self.pending_switch = Some(pending);
                         }
@@ -596,14 +621,23 @@ impl DetectorWorker {
                 self.pending_switch = Some(pending);
             }
         }
+        if self.pending_switch.as_ref().is_some_and(|pending| {
+            pending.method == SwitchMethod::Nova && pending.suppress_stale_nova
+        }) {
+            // ID 0 may still read the previous app's active/last session while a
+            // first-seen app is waiting for its configured target to be applied.
+            state_known = false;
+            self.ime_state_unconfirmed = true;
+            self.ime_detail = "Nova first-seen app waiting for configured mode".into();
+        }
         let mut actual_set_readback = false;
-        if let Some((target, result)) = nova_set_reply {
+        if let Some((target, result, set_context)) = nova_set_reply {
             let replied_at = Instant::now();
-            self.nova_last_get = Some((nova_generation, focus_generation, replied_at));
+            self.nova_last_get = Some((nova_generation, replied_at));
             match result {
                 Ok(Some(actual)) => {
                     actual_set_readback = true;
-                    self.nova_cache = Some(NovaCache { generation: nova_generation, focus_generation, timestamp: replied_at, mode: actual });
+                    self.nova_cache = Some(NovaCache { generation: nova_generation, timestamp: replied_at, mode: actual });
                     lang = nova_mode_lang(actual);
                     state_known = true;
                     self.current_lang = lang;
@@ -615,7 +649,22 @@ impl DetectorWorker {
                         debug!("[nova] active ascii_mode confirmed actual={actual:?}");
                     }
                 }
-                _ => { self.nova_cache = None; state_known = false; self.ime_state_unconfirmed = true; self.ime_detail = "Nova 切换结果未知；不会重试或回退 WM".into(); }
+                Ok(None) => {
+                    self.nova_cache = None;
+                    state_known = false;
+                    self.ime_state_unconfirmed = true;
+                    self.ime_detail = "Nova SET 返回未知；无可用 active/last session".into();
+                    debug!("[nova] SET returned unknown (no active/last session mode)");
+                    if let Some(pending) = set_context { self.schedule_nova_retry_once(pending, replied_at); }
+                }
+                Err(error) => {
+                    self.nova_cache = None;
+                    state_known = false;
+                    self.ime_state_unconfirmed = true;
+                    self.ime_detail = format!("Nova SET 失败：{error:?}；状态未知");
+                    debug!("[nova] SET failed: {error:?}");
+                    if let Some(pending) = set_context { self.schedule_nova_retry_once(pending, replied_at); }
+                }
             }
         }
         self.color = resolve_state_color(cfg, lang, state_known, caps);
@@ -775,9 +824,10 @@ impl DetectorWorker {
                     self.visited_apps.insert(key.clone());
                 }
                 self.pending_switch = Some(PendingSwitch { method, target, snapshot: ctx.clone(),
-                    config_generation: self.watcher.last_gen, focus_generation,
+                    config_generation: self.watcher.last_gen,
                     keyboard_layout: ime_switcher::current_keyboard_layout(ctx.tid),
-                    due: Instant::now() + Duration::from_millis(80), created: Instant::now() });
+                    due: Instant::now() + Duration::from_millis(80), created: Instant::now(),
+                    retry_count: 0, suppress_stale_nova: method == SwitchMethod::Nova && remembered_state.is_none() });
                 if method == SwitchMethod::Ime {
                     self.ime_state_unconfirmed = true;
                     self.color = resolve_state_color(cfg, lang, false, caps);
@@ -791,7 +841,18 @@ impl DetectorWorker {
         }
         if state_known {
             if let Some(key) = app_key {
-                if self.app_states.contains_key(&key) || self.visited_apps.contains(&key) || !auto || decision_scheduled || actual_set_readback {
+                let pending_for_app = self.pending_switch.as_ref().is_some_and(|pending| {
+                    pending.snapshot.exe.as_deref().is_some_and(|exe| exe.eq_ignore_ascii_case(&key))
+                });
+                let already_remembered = self.app_states.contains_key(&key);
+                let should_remember = should_remember_app_state(
+                    already_remembered,
+                    auto,
+                    decision_scheduled,
+                    pending_for_app,
+                    actual_set_readback,
+                );
+                if should_remember {
                     self.app_states.insert(key, lang == LangCode::ZH);
                 }
             }
@@ -951,6 +1012,17 @@ fn nova_mode_lang(mode: NovaMode) -> LangCode {
 
 fn popup_state_known(language_known: bool, pending_readback: bool, caps: bool, has_caret: bool) -> bool {
     caps || has_caret || (language_known && !pending_readback)
+}
+
+fn should_remember_app_state(
+    already_remembered: bool,
+    auto_enabled: bool,
+    decision_scheduled: bool,
+    pending_for_app: bool,
+    actual_set_readback: bool,
+) -> bool {
+    actual_set_readback
+        || (!decision_scheduled && !pending_for_app && (already_remembered || !auto_enabled))
 }
 
 fn popup_label(lang: LangCode, caps_lock: bool, unconfirmed: bool) -> &'static str {
@@ -1143,7 +1215,7 @@ fn set_dpi_awareness() {
 
 #[cfg(test)]
 mod popup_signature_tests {
-    use super::{nova_mode_lang, popup_focus_entered, popup_label, popup_signature_changed, popup_state_known, should_cache_caret_position, snapshots_match};
+    use super::{nova_mode_lang, popup_focus_entered, popup_label, popup_signature_changed, popup_state_known, should_cache_caret_position, should_remember_app_state, snapshots_match};
     use crate::ime_detector::LangCode;
     use crate::ime_switcher::nova_control::NovaMode;
     use crate::win_ctx::ForegroundSnapshot;
@@ -1266,6 +1338,15 @@ mod popup_signature_tests {
     fn nova_mode_mapping_uses_only_real_ascii_mode_values() {
         assert_eq!(nova_mode_lang(NovaMode::Chinese), LangCode::ZH);
         assert_eq!(nova_mode_lang(NovaMode::English), LangCode::EN);
+    }
+
+    #[test]
+    fn first_auto_state_is_not_remembered_before_set_confirmation() {
+        assert!(!should_remember_app_state(false, true, true, false, false));
+        assert!(!should_remember_app_state(false, true, false, true, false));
+        assert!(should_remember_app_state(false, true, false, false, true));
+        assert!(should_remember_app_state(true, true, false, false, false));
+        assert!(should_remember_app_state(false, false, false, false, false));
     }
 
     #[test]

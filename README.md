@@ -15,7 +15,7 @@
 
 - **多语言与大写锁定指示**：按语言（ISO 639-1 语言码，如 `zh`/`en`/`ja`/`ko`/`fr`/`de` 等）自定义指示颜色；支持 `caps` 高优警示色，开启 CapsLock 时优先覆盖语言颜色。
 - 进入可编辑输入位置时，caret 附近短暂显示 `A`、`中`、`英` 或未知状态 `?`；Caps Lock 的 `A` 保持白色。同焦点内移动 caret 只移动浮窗，状态变化才重弹。可调 `[text_popup]` 的位置偏移、时长、文字大小、边距和透明度；还可设置同窗口重新进入输入框时是否再次提醒。颜色设为 `"off"` 只影响上游彩点，不会隐藏文字浮窗。
-- **自动切换方式**：`method = "ime"` 使用通用 `WM_IME_CONTROL` 请求并等待新鲜 WM readback；`method = "nova"` 读取并设置 Nova active/last session 的真实 Rime `ascii_mode`。Nova IPC 无活动会话、超时或错误时状态保持未知（灰色及 `?`），绝不从 `open == 0` 或 WM 镜像推断英文。切换请求在焦点稳定 80ms 后发送；若 Caps Lock 开启，会先单独发送 CapsLock 解除大写锁定，再发送中英切换；CapsLock 无法关闭时跳过本次中英写入。Nova 只按 SET 返回的实际模式确认，不匹配时显示实际状态且不重试。
+- **自动切换方式**：`method = "ime"` 使用通用 `WM_IME_CONTROL` 请求并等待新鲜 WM readback；`method = "nova"` 读取并设置 Nova active/last session 的真实 Rime `ascii_mode`。Nova IPC 无活动会话、超时或错误时状态保持未知（灰色及 `?`），绝不从 `open == 0` 或 WM 镜像推断英文。切换请求在焦点稳定 80ms 后发送；若 Caps Lock 开启，会先单独发送 CapsLock 解除大写锁定，再发送中英切换；CapsLock 无法关闭时跳过本次中英写入。Nova 自动切换按应用记忆或默认/例外规则决定目标，焦点稳定后直接 SET，不等待前置 GET；首次应用在 SET 回包前保持未知，避免显示上一应用的 active/last 状态。仅当 SET 未返回可用状态时重试一次；有效但不匹配时显示实际状态，不再重复写入。
 - **光标跟随**：在文本光标下方显示彩色指示球（支持记事本、VS Code、Chrome、Windows Terminal、Zed、微信等主流软件）。
 - **自动切换**：切换到前台程序时按默认状态（中文/英文）请求切换；命中例外名单时请求相反状态。名单标题随默认状态显示为“英文程序名单”或“中文程序名单”，按程序文件名匹配。仅处理中文输入布局；关闭自动切换时不改输入状态。
 - **Nova session IPC**：`method = "nova"` 通过官方有界 named-pipe API 操作 active/last session；GET/SET 均使用 session ID `0`，每次 I/O 最长 180ms。不检测 TSF profile；若当前使用其他输入法，命令仍可能作用于 Nova 的 active/last session。
