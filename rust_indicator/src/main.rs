@@ -331,6 +331,7 @@ struct DetectorWorker {
     nova_set_context: Option<PendingSwitch>,
     nova_broadcast_seq_seen: u64,
     nova_broadcast_floor: u64,
+    nova_broadcast_seen: bool,
     app_states: HashMap<String, bool>,
     visited_apps: HashSet<String>,
 }
@@ -394,6 +395,7 @@ impl DetectorWorker {
             nova_set_context: None,
             nova_broadcast_seq_seen: 0,
             nova_broadcast_floor: 0,
+            nova_broadcast_seen: false,
             app_states: HashMap::new(),
             visited_apps: HashSet::new(),
         }
@@ -418,6 +420,7 @@ impl DetectorWorker {
             self.nova_cache = None;
             self.nova_last_get = None;
             self.nova_set_context = None;
+            self.nova_broadcast_seen = false;
             self.ime_detector = ImeDetector::new();
             self.pending_switch = None;
             self.ime_state_unconfirmed = true;
@@ -559,6 +562,10 @@ impl DetectorWorker {
             let broadcast_mode = self.shared.nova_broadcast_mode.load(Ordering::Relaxed);
             let broadcast_session = self.shared.nova_broadcast_session.load(Ordering::Relaxed);
             if is_nova {
+                if !self.nova_broadcast_seen {
+                    debug!("[nova] registered active/last mode broadcasts detected; polling fallback disabled");
+                }
+                self.nova_broadcast_seen = true;
                 let timestamp = Instant::now();
                 match broadcast_mode {
                     1 | 2 => {
@@ -575,6 +582,11 @@ impl DetectorWorker {
                             .map(str::to_lowercase);
                         if let Some(key) = set_app {
                             self.app_states.insert(key, mode == NovaMode::Chinese);
+                        } else if self.nova_set_context.is_none() && self.pending_switch.is_none()
+                            && let Some(key) = app_key.as_ref()
+                            && (self.app_states.contains_key(key) || self.visited_apps.contains(key) || !auto)
+                        {
+                            self.app_states.insert(key.clone(), mode == NovaMode::Chinese);
                         }
                         debug!("[nova] broadcast received active/last mode={mode:?} session={broadcast_session}");
                     }
@@ -606,7 +618,8 @@ impl DetectorWorker {
             SwitchMethod::Nova => {
                 let fresh = self.nova_cache.filter(|cache| cache.generation == nova_generation && cache.timestamp.elapsed() <= Duration::from_millis(500));
                 let get_due = self.nova_last_get.is_none_or(|(generation, at)| generation != nova_generation || at.elapsed() >= Duration::from_millis(100));
-                if !self.nova_busy && get_due && nova_set_reply.is_none() && !defer_nova_get_for_switch {
+                let polling_allowed = !self.nova_broadcast_seen || self.nova_cache.is_none();
+                if !self.nova_busy && get_due && nova_set_reply.is_none() && !defer_nova_get_for_switch && polling_allowed {
                     self.nova_request_id = self.nova_request_id.wrapping_add(1);
                     self.nova_busy = self.nova.submit(self.nova_request_id, nova_generation, focus_generation, NovaOperation::Get);
                     if self.nova_busy { self.nova_last_get = Some((nova_generation, Instant::now())); }
