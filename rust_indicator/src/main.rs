@@ -426,11 +426,17 @@ impl DetectorWorker {
         }
     }
 
-    fn schedule_nova_retry_once(&mut self, mut pending: PendingSwitch, now: Instant) {
-        if pending.retry_count != 0 || self.pending_switch.is_some()
-            || self.watcher.cfg.autoswitch.method != SwitchMethod::Nova
-            || !self.shared.auto_switch.load(Ordering::SeqCst)
-            || pending.config_generation != self.watcher.last_gen
+    fn schedule_nova_retry_once(
+        pending_switch: &mut Option<PendingSwitch>,
+        mut pending: PendingSwitch,
+        now: Instant,
+        method: SwitchMethod,
+        auto_enabled: bool,
+        config_generation: u64,
+    ) {
+        if pending.retry_count != 0 || pending_switch.is_some()
+            || method != SwitchMethod::Nova || !auto_enabled
+            || pending.config_generation != config_generation
             || !ForegroundSnapshot::capture().as_ref()
                 .is_some_and(|current| ime_switcher::same_foreground_context(&pending.snapshot, current))
         {
@@ -440,7 +446,7 @@ impl DetectorWorker {
         pending.created = now;
         pending.due = now + Duration::from_millis(100);
         debug!("[nova] SET unknown; retrying once in 100ms app={}", pending.snapshot.exe.as_deref().unwrap_or("?"));
-        self.pending_switch = Some(pending);
+        *pending_switch = Some(pending);
     }
 
     /// A 段（100ms）：更新语言状态、自动切换与 caret 悬浮窗显隐
@@ -655,7 +661,12 @@ impl DetectorWorker {
                     self.ime_state_unconfirmed = true;
                     self.ime_detail = "Nova SET 返回未知；无可用 active/last session".into();
                     debug!("[nova] SET returned unknown (no active/last session mode)");
-                    if let Some(pending) = set_context { self.schedule_nova_retry_once(pending, replied_at); }
+                    if let Some(pending) = set_context {
+                        let method = cfg.autoswitch.method;
+                        let auto_enabled = self.shared.auto_switch.load(Ordering::SeqCst);
+                        let config_generation = self.watcher.last_gen;
+                        Self::schedule_nova_retry_once(&mut self.pending_switch, pending, replied_at, method, auto_enabled, config_generation);
+                    }
                 }
                 Err(error) => {
                     self.nova_cache = None;
@@ -663,7 +674,12 @@ impl DetectorWorker {
                     self.ime_state_unconfirmed = true;
                     self.ime_detail = format!("Nova SET 失败：{error:?}；状态未知");
                     debug!("[nova] SET failed: {error:?}");
-                    if let Some(pending) = set_context { self.schedule_nova_retry_once(pending, replied_at); }
+                    if let Some(pending) = set_context {
+                        let method = cfg.autoswitch.method;
+                        let auto_enabled = self.shared.auto_switch.load(Ordering::SeqCst);
+                        let config_generation = self.watcher.last_gen;
+                        Self::schedule_nova_retry_once(&mut self.pending_switch, pending, replied_at, method, auto_enabled, config_generation);
+                    }
                 }
             }
         }
