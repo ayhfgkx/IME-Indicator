@@ -972,7 +972,7 @@ impl DetectorWorker {
         if cfg.autoswitch.method == SwitchMethod::Nova && auto && !decision_scheduled
             && self.pending_switch.is_none() && !self.nova_busy
             && let Some(context) = snap.as_ref()
-            && supports_chinese_layout(context.primary_lang)
+            && ime_switcher::supports_chinese_layout(context.primary_lang)
             && let Some(cache) = self.nova_cache.filter(|cache| cache.generation == nova_generation)
         {
             let key = context.exe.as_deref().unwrap_or("").to_lowercase();
