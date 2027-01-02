@@ -92,7 +92,6 @@ fn main() {
         running: AtomicBool::new(true),
         auto_switch: auto_switch.clone(),
         nova_broadcast_mode: AtomicU32::new(0),
-        nova_broadcast_session: AtomicU32::new(0),
         nova_broadcast_seq: AtomicU64::new(0),
         foreground_elevated: AtomicBool::new(false),
     });
@@ -145,8 +144,7 @@ fn main() {
             // 与 RestartHost 一样由托盘 WM_COPYDATA 分支直接处理，不会落到此处
             ipc::IpcCommand::RestartHostElevated => false,
         }),
-        on_nova_mode_changed: Box::new(move |mode, session_id| {
-            nova_broadcast_shared.nova_broadcast_session.store(session_id, Ordering::Relaxed);
+        on_nova_mode_changed: Box::new(move |mode, _session_id| {
             nova_broadcast_shared.nova_broadcast_mode.store(mode, Ordering::Relaxed);
             nova_broadcast_shared.nova_broadcast_seq.fetch_add(1, Ordering::Release);
             nova_broadcast_monitor.wake_detector_loop();
@@ -243,9 +241,8 @@ fn sync_runtime_on_commit(
 struct SharedState {
     running: AtomicBool,
     auto_switch: Arc<AtomicBool>,
-    /// Latest Nova active/last broadcast state and arrival sequence.
+    /// Latest global Nova mode broadcast and arrival sequence.
     nova_broadcast_mode: AtomicU32,
-    nova_broadcast_session: AtomicU32,
     nova_broadcast_seq: AtomicU64,
     /// 前台是否为高权限/受保护窗口（UIPI 会拦截低权限全局钩子事件，此时暂停事件休眠保持活跃轮询）
     foreground_elevated: AtomicBool,
@@ -302,7 +299,6 @@ struct PendingNovaBroadcast {
     generation: u64,
     due: Instant,
     mode: NovaMode,
-    session: u32,
 }
 
 struct DetectorWorker {
@@ -528,8 +524,8 @@ impl DetectorWorker {
             self.watcher.last_gen.hash(&mut hasher);
             hasher.finish()
         };
-        // ID 0 is scoped to the active/last per-exe context; same-app HWND changes
-        // do not invalidate a GET/SET reply.
+        // ID 0 is the global mode; its async reply is scoped to the foreground
+        // exe/layout generation so a fast app switch cannot accept an old reply.
         let mut nova_set_reply = None;
         while let Some(reply) = self.nova.poll() {
             self.nova_busy = false;
@@ -541,14 +537,14 @@ impl DetectorWorker {
                             let changed = self.nova_cache.is_none_or(|cache| cache.mode != mode);
                             self.nova_cache = Some(NovaCache { generation: reply.generation, timestamp: Instant::now(), mode });
                             self.ime_state_unconfirmed = false;
-                            self.ime_detail = format!("Nova active/last ascii_mode：{mode:?}");
-                            if changed { debug!("[nova] GET confirmed active/last mode={mode:?}"); }
+                            self.ime_detail = format!("Nova global ascii_mode：{mode:?}");
+                            if changed { debug!("[nova] GET confirmed global mode={mode:?}"); }
                         }
                         Ok(None) => {
                             self.nova_cache = None;
                             self.ime_state_unconfirmed = true;
-                            self.ime_detail = "Nova active/last ascii_mode unavailable; status unknown".into();
-                            debug!("[nova] GET returned unknown (no active/last session mode)");
+                            self.ime_detail = "Nova global mode unavailable; status unknown".into();
+                            debug!("[nova] GET returned no global mode");
                         }
                         Err(error) => {
                             self.nova_cache = None;
@@ -572,10 +568,9 @@ impl DetectorWorker {
             self.nova_broadcast_seq_seen = broadcast_seq;
             self.nova_broadcast_floor = self.nova_request_id;
             let broadcast_mode = self.shared.nova_broadcast_mode.load(Ordering::Relaxed);
-            let broadcast_session = self.shared.nova_broadcast_session.load(Ordering::Relaxed);
             if is_nova {
                 if !self.nova_broadcast_seen {
-                    debug!("[nova] registered active/last mode broadcasts detected; polling fallback disabled");
+                    debug!("[nova] global mode broadcasts detected; polling fallback disabled");
                 }
                 self.nova_broadcast_seen = true;
                 match broadcast_mode {
@@ -586,16 +581,15 @@ impl DetectorWorker {
                             generation: nova_generation,
                             due: Instant::now() + Duration::from_millis(100),
                             mode,
-                            session: broadcast_session,
                         });
-                        debug!("[nova] broadcast queued for stability mode={mode:?} session={broadcast_session} delay_ms=100");
+                        debug!("[nova] global mode broadcast queued for stability mode={mode:?} delay_ms=100");
                     }
                     _ => {
                         self.nova_broadcast_pending = None;
                         self.nova_cache = None;
                         self.ime_state_unconfirmed = true;
                         self.ime_detail = "Nova broadcast reported unknown mode".into();
-                        debug!("[nova] broadcast received unknown mode session={broadcast_session}");
+                        debug!("[nova] global mode broadcast reported unknown value");
                     }
                 }
             }
@@ -604,7 +598,7 @@ impl DetectorWorker {
         if is_nova && let Some(pending) = self.nova_broadcast_pending {
             if pending.generation != nova_generation {
                 self.nova_broadcast_pending = None;
-                debug!("[nova] discarded delayed broadcast after app/layout change session={}", pending.session);
+                debug!("[nova] discarded delayed global mode broadcast after app/layout change");
             } else if pending.seq == latest_broadcast_seq && Instant::now() >= pending.due {
                 self.nova_broadcast_pending = None;
                 let timestamp = Instant::now();
@@ -613,7 +607,7 @@ impl DetectorWorker {
                 self.nova_last_get = Some((nova_generation, timestamp));
                 self.current_lang = nova_mode_lang(mode);
                 self.ime_state_unconfirmed = false;
-                self.ime_detail = format!("Nova active/last broadcast：{mode:?}");
+                self.ime_detail = format!("Nova global mode broadcast：{mode:?}");
                 let set_app = self.nova_set_context.as_ref()
                     .filter(|context| context.config_generation == self.watcher.last_gen
                         && snap.as_ref().is_some_and(|current| ime_switcher::same_app_context(&context.snapshot, current)))
@@ -627,7 +621,7 @@ impl DetectorWorker {
                 {
                     self.app_states.insert(key.clone(), mode == NovaMode::Chinese);
                 }
-                debug!("[nova] broadcast stable mode={mode:?} session={} after 100ms", pending.session);
+                debug!("[nova] stable global mode={mode:?} applied after 100ms");
             }
         }
         if !is_nova {
@@ -706,7 +700,7 @@ impl DetectorWorker {
                             self.nova_last_get = None;
                             self.ime_state_unconfirmed = true;
                             state_known = false;
-                            self.ime_detail = "Nova active/last SET 等待读回".into();
+                            self.ime_detail = "Nova global SET 等待读回".into();
                             debug!("[nova] SET queued target={} app={}", if pending.target { "zh" } else { "en" }, pending.snapshot.exe.as_deref().unwrap_or("?"));
                             self.nova_set_context = Some(pending);
                         } else {
@@ -734,7 +728,7 @@ impl DetectorWorker {
         if self.pending_switch.as_ref().is_some_and(|pending| {
             pending.method == SwitchMethod::Nova && pending.suppress_stale_nova
         }) {
-            // ID 0 may still read the previous app's active/last session while a
+            // A cached global mode may be from the previous app while a
             // first-seen app is waiting for its configured target to be applied.
             state_known = false;
             self.ime_state_unconfirmed = true;
@@ -752,7 +746,7 @@ impl DetectorWorker {
                     state_known = true;
                     self.current_lang = lang;
                     self.ime_state_unconfirmed = false;
-                    self.ime_detail = format!("Nova active/last IPC 实际读回：{actual:?}");
+                    self.ime_detail = format!("Nova global IPC 实际读回：{actual:?}");
                     if actual != target {
                         debug!("[nova] actual mode mismatch target={} actual={actual:?}; state reflects actual reply", if target == NovaMode::Chinese { "zh" } else { "en" });
                     } else {
@@ -763,8 +757,8 @@ impl DetectorWorker {
                     self.nova_cache = None;
                     state_known = false;
                     self.ime_state_unconfirmed = true;
-                    self.ime_detail = "Nova SET 返回未知；无可用 active/last session".into();
-                    debug!("[nova] SET returned unknown (no active/last session mode)");
+                    self.ime_detail = "Nova global SET returned no mode".into();
+                    debug!("[nova] SET returned no global mode");
                     if let Some(pending) = set_context {
                         let method = cfg.autoswitch.method;
                         let auto_enabled = self.shared.auto_switch.load(Ordering::SeqCst);
