@@ -1311,13 +1311,19 @@ fn switch_context_matches(method: SwitchMethod, expected: &ForegroundSnapshot, c
     }
 }
 
-fn caps_confirmation_reusable(cached_app: &str, expires: Instant, app: &str, now: Instant) -> bool {
-    cached_app == app && now <= expires
+fn caps_confirmation_reusable(
+    cached_app: &str,
+    expires: Instant,
+    app: &str,
+    now: Instant,
+    caps_lock_on: bool,
+) -> bool {
+    cached_app == app && now <= expires && !caps_lock_on
 }
 
 fn ensure_caps_for_set(cache: &mut Option<(String, Instant)>, app: &str, now: Instant) -> bool {
     if cache.as_ref().is_some_and(|(cached_app, expires)| {
-        caps_confirmation_reusable(cached_app, *expires, app, now)
+        caps_confirmation_reusable(cached_app, *expires, app, now, caps_lock_on())
     }) {
         return true;
     }
@@ -1587,9 +1593,10 @@ mod popup_signature_tests {
         use std::time::{Duration, Instant};
         let now = Instant::now();
         let expires = now + Duration::from_millis(500);
-        assert!(caps_confirmation_reusable("editor.exe", expires, "editor.exe", now));
-        assert!(!caps_confirmation_reusable("editor.exe", expires, "other.exe", now));
-        assert!(!caps_confirmation_reusable("editor.exe", expires, "editor.exe", expires + Duration::from_millis(1)));
+        assert!(caps_confirmation_reusable("editor.exe", expires, "editor.exe", now, false));
+        assert!(!caps_confirmation_reusable("editor.exe", expires, "editor.exe", now, true));
+        assert!(!caps_confirmation_reusable("editor.exe", expires, "other.exe", now, false));
+        assert!(!caps_confirmation_reusable("editor.exe", expires, "editor.exe", expires + Duration::from_millis(1), false));
     }
 
     #[test]
