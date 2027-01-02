@@ -1001,7 +1001,7 @@ mod tests {
         poll.insert("state_interval_ms".to_string(), "200".to_string());
         user.insert("poll".to_string(), poll);
         let (merged, missing) = merge_template(&user, &HashMap::new(), Lang::Zh);
-        assert_eq!(missing, 30);
+        assert_eq!(missing, 32);
         assert!(merged.contains("state_interval_ms = 200"));
         assert!(merged.contains("caps = \"#a0a0a0dd\""));
         assert!(merged.contains("en = \"#0077ffdd\""));
@@ -1030,7 +1030,7 @@ mod tests {
         );
         let user = HashMap::new();
         let (merged, missing) = merge_template(&user, &raw_dyn, Lang::Zh);
-        assert_eq!(missing, 26);
+        assert_eq!(missing, 28);
         assert!(merged.contains("# en = \"#0077ffdd\""));
         assert!(merged.contains("fr = \"#336699dd\""));
         assert!(!merged.contains("\nen = \"#0077ffdd\""));
