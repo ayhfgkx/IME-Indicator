@@ -262,6 +262,15 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_activity_and_focus_generation_never_trigger_set() {
+        let mut state = AutoSwitcher::new();
+        let app = snapshot("editor.exe", 0x004);
+        assert!(state.update(Some(&app), true, false, true, 1, 10, None, 1).is_some());
+        assert!(state.update(Some(&app), true, false, true, 1, 11, None, 2).is_none());
+        assert!(state.update(Some(&app), true, false, true, 1, 12, Some(HWND(99usize as *mut _)), 999).is_none());
+    }
+
+    #[test]
     fn foreground_and_rule_changes_trigger_once() {
         let mut state = AutoSwitcher::new();
         let default_app = snapshot("default.exe", 0x004);

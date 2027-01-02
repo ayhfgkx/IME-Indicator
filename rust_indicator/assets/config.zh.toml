@@ -55,6 +55,8 @@ enable = true          # 自动切换开关（运行时可用托盘菜单切换�
 default_state = "zh"  # 默认输入状态：zh / en
 method = "ime"         # ime: 通用 WM_IME_CONTROL；nova: Nova active/last session IPC（ascii_mode）
 match = []              # 例外程序名单：命中后切为与默认状态相反的状态；只填 exe 文件名，支持 * / ?
+memory_match = []       # 仅为选中的 exe 启用上次状态记忆；默认关闭
+memory_minutes = 30     # 每个 exe 的记忆 TTL（1–1440 分钟）
 
 [ime_comp]
 # 注入通道：向名单内程序注入 imecomp_payload.dll，在目标进程内读 IME

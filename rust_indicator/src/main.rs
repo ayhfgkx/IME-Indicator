@@ -338,7 +338,9 @@ struct DetectorWorker {
     nova_broadcast_floor: u64,
     nova_broadcast_seen: bool,
     nova_broadcast_pending: Option<PendingNovaBroadcast>,
-    app_states: HashMap<String, bool>,
+    app_states: HashMap<String, (bool, Instant)>,
+    observed_app_states: HashMap<String, bool>,
+    auto_set_expected: Option<(String, bool)>,
     visited_apps: HashSet<String>,
 }
 
@@ -404,6 +406,8 @@ impl DetectorWorker {
             nova_broadcast_seen: false,
             nova_broadcast_pending: None,
             app_states: HashMap::new(),
+            observed_app_states: HashMap::new(),
+            auto_set_expected: None,
             visited_apps: HashSet::new(),
         }
     }
@@ -412,18 +416,26 @@ impl DetectorWorker {
     fn sync_config(&mut self) {
         let old_repeat_on_focus = self.watcher.cfg.text_popup.repeat_on_focus;
         let old_method = self.watcher.cfg.autoswitch.method;
+        let old_memory_match = self.watcher.cfg.autoswitch.memory_match.clone();
+        let old_memory_minutes = self.watcher.cfg.autoswitch.memory_minutes;
         if !self.watcher.refresh() {
             return;
         }
 
         let cfg = &self.watcher.cfg;
-        if old_method != cfg.autoswitch.method {
-            // A mode learned through the old API must not override the new method's
-            // configured default on the first foreground decision.
+        if old_memory_match != cfg.autoswitch.memory_match
+            || old_memory_minutes != cfg.autoswitch.memory_minutes
+        {
             self.app_states.clear();
+            self.observed_app_states.clear();
+            self.auto_set_expected = None;
+        }
+        if old_method != cfg.autoswitch.method {
+            self.observed_app_states.clear();
+            // Re-evaluate the foreground under the newly selected switch method.
             self.visited_apps.clear();
             self.switcher = AutoSwitcher::new();
-            debug!("[ime_switcher] method changed; cleared per-exe runtime state memory");
+            debug!("[ime_switcher] method changed; kept valid opt-in memory and reset switch context");
             self.nova_cache = None;
             self.nova_last_get = None;
             self.nova_set_context = None;
@@ -484,6 +496,8 @@ impl DetectorWorker {
     /// A 段（100ms）：更新语言状态、自动切换与 caret 悬浮窗显隐
     fn tick_state(&mut self) {
         let cfg = &self.watcher.cfg;
+        let memory_ttl = Duration::from_secs(u64::from(cfg.autoswitch.memory_minutes) * 60);
+        self.app_states.retain(|exe, (_, expires)| *expires > Instant::now() && cfg.autoswitch.remembers(exe));
         let focus_generation = self.monitor.focus_generation();
         let snap = ForegroundSnapshot::capture();
         let app_key = snap.as_ref().and_then(|ctx| ctx.exe.as_deref()).map(str::to_lowercase);
@@ -608,20 +622,7 @@ impl DetectorWorker {
                 self.current_lang = nova_mode_lang(mode);
                 self.ime_state_unconfirmed = false;
                 self.ime_detail = format!("Nova global mode broadcast：{mode:?}");
-                let set_app = self.nova_set_context.as_ref()
-                    .filter(|context| context.config_generation == self.watcher.last_gen
-                        && snap.as_ref().is_some_and(|current| ime_switcher::same_app_context(&context.snapshot, current)))
-                    .and_then(|context| context.snapshot.exe.as_deref())
-                    .map(str::to_lowercase);
-                if let Some(key) = set_app {
-                    self.app_states.insert(key, mode == NovaMode::Chinese);
-                } else if self.nova_set_context.is_none() && self.pending_switch.is_none()
-                    && let Some(key) = app_key.as_ref()
-                    && (self.app_states.contains_key(key) || self.visited_apps.contains(key) || !auto)
-                {
-                    self.app_states.insert(key.clone(), mode == NovaMode::Chinese);
-                }
-                debug!("[nova] stable global mode={mode:?} applied after 100ms");
+                debug!("[nova] stable global mode={mode:?} observed; global broadcast is not attributed to an exe");
             }
         }
         if !is_nova {
@@ -828,6 +829,9 @@ impl DetectorWorker {
         if let Some((method, target, outcome)) = due_switch_outcome {
             match (method, outcome) {
                 (SwitchMethod::Ime, SwitchOutcome::GenericSent) => {
+                    if let Some(key) = app_key.as_ref() {
+                        self.auto_set_expected = Some((key.clone(), target));
+                    }
                     self.ime_state_unconfirmed = true;
                     self.ime_detector.log_next_readback(target);
                     state_known = false;
@@ -923,7 +927,9 @@ impl DetectorWorker {
             .is_some_and(|e| cfg.autoswitch.allows(e));
         let post_decision_generation = self.monitor.activity_generation();
         let configured_default = cfg.autoswitch.default_is_zh();
-        let remembered_state = app_key.as_ref().and_then(|key| self.app_states.get(key).copied());
+        let remembered_state = app_key.as_ref().and_then(|key| {
+            cfg.autoswitch.remembers(key).then(|| remembered_app_state(&self.app_states, key, Instant::now())).flatten()
+        });
         let post_decision = self.switcher.update(
             snap.as_ref(), auto, app_matches, configured_default,
             autoswitch_signature(cfg), focus_generation,
@@ -963,22 +969,42 @@ impl DetectorWorker {
                     ctx.exe.as_deref().unwrap_or("?"));
             }
         }
-        if state_known {
-            if let Some(key) = app_key {
-                let pending_for_app = self.pending_switch.as_ref().is_some_and(|pending| {
-                    pending.snapshot.exe.as_deref().is_some_and(|exe| exe.eq_ignore_ascii_case(&key))
+        if cfg.autoswitch.method == SwitchMethod::Nova && auto && !decision_scheduled
+            && self.pending_switch.is_none() && !self.nova_busy
+            && let Some(context) = snap.as_ref()
+            && supports_chinese_layout(context.primary_lang)
+            && let Some(cache) = self.nova_cache.filter(|cache| cache.generation == nova_generation)
+        {
+            let key = context.exe.as_deref().unwrap_or("").to_lowercase();
+            let rule_target = cfg.autoswitch.default_is_zh() ^ cfg.autoswitch.allows(&key);
+            let target = remembered_state.unwrap_or(rule_target);
+            if (cache.mode == NovaMode::Chinese) != target {
+                self.pending_switch = Some(PendingSwitch {
+                    method: SwitchMethod::Nova,
+                    target,
+                    snapshot: context.clone(),
+                    config_generation: self.watcher.last_gen,
+                    keyboard_layout: ime_switcher::current_keyboard_layout(context.tid),
+                    due: Instant::now() + Duration::from_millis(80),
+                    created: Instant::now(),
+                    retry_count: 0,
+                    suppress_stale_nova: false,
                 });
-                let already_remembered = self.app_states.contains_key(&key);
-                let should_remember = should_remember_app_state(
-                    already_remembered,
-                    auto,
-                    decision_scheduled,
-                    pending_for_app,
-                    actual_set_readback,
-                );
-                if should_remember {
-                    self.app_states.insert(key, lang == LangCode::ZH);
-                }
+                debug!("[nova] global mode conflicts with Indicator target; corrective SET scheduled app={key}");
+            }
+        }
+        if state_known && cfg.autoswitch.method == SwitchMethod::Ime && !decision_scheduled
+            && !actual_set_readback && self.pending_switch.is_none()
+            && let Some(key) = app_key.as_ref()
+        {
+            let state = lang == LangCode::ZH;
+            let previous = self.observed_app_states.insert(key.clone(), state);
+            let auto_write = self.auto_set_expected.as_ref().is_some_and(|(exe, _)| exe.eq_ignore_ascii_case(key));
+            if auto_write {
+                self.auto_set_expected = None;
+            } else if previous.is_some_and(|old| old != state) && cfg.autoswitch.remembers(key) {
+                // A mode transition observed through this foreground app's WM IME state is attributable to it.
+                self.app_states.insert(key.clone(), (state, Instant::now() + memory_ttl));
             }
         }
 
@@ -1145,15 +1171,12 @@ fn switch_context_matches(method: SwitchMethod, expected: &ForegroundSnapshot, c
     }
 }
 
-fn should_remember_app_state(
-    already_remembered: bool,
-    auto_enabled: bool,
-    decision_scheduled: bool,
-    pending_for_app: bool,
-    actual_set_readback: bool,
-) -> bool {
-    actual_set_readback
-        || (!decision_scheduled && !pending_for_app && (already_remembered || !auto_enabled))
+fn remembered_app_state(
+    app_states: &HashMap<String, (bool, Instant)>,
+    key: &str,
+    now: Instant,
+) -> Option<bool> {
+    app_states.get(key).filter(|(_, expires)| *expires > now).map(|(state, _)| *state)
 }
 
 fn popup_label(lang: LangCode, caps_lock: bool, unconfirmed: bool) -> &'static str {
@@ -1178,6 +1201,8 @@ fn autoswitch_signature(cfg: &config::Config) -> u64 {
     cfg.autoswitch.default_state.hash(&mut hasher);
     cfg.autoswitch.method.as_str().hash(&mut hasher);
     cfg.autoswitch.match_list.hash(&mut hasher);
+    cfg.autoswitch.memory_match.hash(&mut hasher);
+    cfg.autoswitch.memory_minutes.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1346,7 +1371,7 @@ fn set_dpi_awareness() {
 
 #[cfg(test)]
 mod popup_signature_tests {
-    use super::{nova_mode_lang, popup_focus_entered, popup_label, popup_signature_changed, popup_state_known, should_cache_caret_position, should_remember_app_state, snapshots_match};
+    use super::{nova_mode_lang, popup_focus_entered, popup_label, popup_signature_changed, popup_state_known, should_cache_caret_position, remembered_app_state, snapshots_match};
     use crate::ime_detector::LangCode;
     use crate::ime_switcher::nova_control::NovaMode;
     use crate::win_ctx::ForegroundSnapshot;
@@ -1473,12 +1498,15 @@ mod popup_signature_tests {
     }
 
     #[test]
-    fn first_auto_state_is_not_remembered_before_set_confirmation() {
-        assert!(!should_remember_app_state(false, true, true, false, false));
-        assert!(!should_remember_app_state(false, true, false, true, false));
-        assert!(should_remember_app_state(false, true, false, false, true));
-        assert!(should_remember_app_state(true, true, false, false, false));
-        assert!(should_remember_app_state(false, false, false, false, false));
+    fn per_exe_memory_is_opt_in_and_expires_at_ttl() {
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut states = HashMap::new();
+        states.insert("editor.exe".to_string(), (true, now + Duration::from_secs(60)));
+        assert_eq!(remembered_app_state(&states, "editor.exe", now), Some(true));
+        assert_eq!(remembered_app_state(&states, "editor.exe", now + Duration::from_secs(60)), None);
+        assert_eq!(remembered_app_state(&states, "other.exe", now), None);
     }
 
     #[test]

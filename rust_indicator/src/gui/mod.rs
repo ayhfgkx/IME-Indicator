@@ -40,6 +40,7 @@ pub enum Destination {
     ImeCompMatch,
     ImeCompExclude,
     AutoswitchMatch,
+    MemoryMatch,
 }
 
 struct SettingsApp {
@@ -162,6 +163,9 @@ impl SettingsApp {
                 }
                 Destination::AutoswitchMatch => {
                     self.autoswitch_inputs.match_input = exe;
+                }
+                Destination::MemoryMatch => {
+                    self.autoswitch_inputs.memory_input = exe;
                 }
             },
             picker::Outcome::NoTarget => {

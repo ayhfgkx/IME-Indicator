@@ -106,6 +106,10 @@ pub struct AutoswitchConfig {
     pub method: SwitchMethod,
     /// 例外程序名单（通配符）；命中后使用与默认状态相反的状态
     pub match_list: Vec<String>,
+    /// 明确选择启用 TTL 记忆的 exe basename；默认关闭
+    pub memory_match: Vec<String>,
+    /// 每个选中 exe 的记忆有效分钟数
+    pub memory_minutes: u32,
 }
 
 impl AutoswitchConfig {
@@ -115,6 +119,10 @@ impl AutoswitchConfig {
 
     pub fn allows(&self, exe: &str) -> bool {
         self.match_list.iter().any(|p| glob_match(p, exe))
+    }
+
+    pub fn remembers(&self, exe: &str) -> bool {
+        self.memory_match.iter().any(|p| glob_match(p, exe))
     }
 }
 
@@ -204,6 +212,8 @@ impl Default for Config {
                 default_state: "zh".to_string(),
                 method: SwitchMethod::Ime,
                 match_list: Vec::new(),
+                memory_match: Vec::new(),
+                memory_minutes: 30,
             },
             ime_comp: ProcessFilter {
                 // 注入只对已知受益的程序开（GPUI/Zed / WezTerm 等自绘应用常规检测全灭）
@@ -531,6 +541,9 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
             false
         }
     });
+    apply("autoswitch", "memory_minutes", &mut |v| {
+        parse_in_range(v, 1u32..=1440, &mut config.autoswitch.memory_minutes)
+    });
     apply("log", "level", &mut |v| {
         let s = v.trim_matches('"').to_lowercase();
         if LOG_LEVELS.contains(&s.as_str()) {
@@ -570,6 +583,7 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
 
     for (sec, key, dest) in [
         ("autoswitch", "match", &mut config.autoswitch.match_list),
+        ("autoswitch", "memory_match", &mut config.autoswitch.memory_match),
         ("ime_comp", "match", &mut config.ime_comp.r#match),
         ("ime_comp", "exclude", &mut config.ime_comp.exclude),
     ] {
@@ -775,9 +789,13 @@ fn serialize_fixed_value(sec: &str, key: &str, cfg: &Config) -> Option<String> {
         ("autoswitch", "enable") => Some(cfg.autoswitch.enable.to_string()),
         ("autoswitch", "default_state") => Some(quote_toml_str(&cfg.autoswitch.default_state)),
         ("autoswitch", "method") => Some(quote_toml_str(cfg.autoswitch.method.as_str())),
+        ("autoswitch", "memory_minutes") => Some(cfg.autoswitch.memory_minutes.to_string()),
         ("autoswitch", "match") => {
             Some(format_toml_list(cfg.autoswitch.match_list.iter().map(|s| quote_toml_str(s))))
         }
+        ("autoswitch", "memory_match") => Some(format_toml_list(
+            cfg.autoswitch.memory_match.iter().map(|s| quote_toml_str(s)),
+        )),
         ("ime_comp", "match") => {
             Some(format_toml_list(cfg.ime_comp.r#match.iter().map(|s| quote_toml_str(s))))
         }
@@ -958,6 +976,23 @@ pub fn list_allows(exe: &str, match_list: &[String], exclude_list: &[String]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_exe_memory_is_opt_in_and_matches_selected_apps() {
+        let mut cfg = Config::default();
+        assert!(cfg.autoswitch.memory_match.is_empty());
+        assert!(!cfg.autoswitch.remembers("editor.exe"));
+        cfg.autoswitch.memory_match.push("Editor.exe".into());
+        assert!(cfg.autoswitch.remembers("editor.exe"));
+        assert!(!cfg.autoswitch.remembers("other.exe"));
+        assert_eq!(cfg.autoswitch.memory_minutes, 30);
+
+        let (parsed, _) = parse_and_repair("[autoswitch]\nmemory_match = [\"editor.exe\"]\nmemory_minutes = 45\n");
+        assert_eq!(parsed.autoswitch.memory_match, vec!["editor.exe".to_string()]);
+        assert_eq!(parsed.autoswitch.memory_minutes, 45);
+        let (invalid, _) = parse_and_repair("[autoswitch]\nmemory_minutes = 0\n");
+        assert_eq!(invalid.autoswitch.memory_minutes, 30);
+    }
 
     #[test]
     fn test_merge_template() {
@@ -1147,6 +1182,8 @@ mod tests {
         cfg.autoswitch.default_state = "en".to_string();
         cfg.autoswitch.method = SwitchMethod::Nova;
         cfg.autoswitch.match_list = vec!["notepad.exe".to_string(), "code.exe".to_string()];
+        cfg.autoswitch.memory_match = vec!["code.exe".to_string()];
+        cfg.autoswitch.memory_minutes = 45;
 
         cfg.ime_comp.r#match = vec!["zed.exe".to_string(), "wezterm-gui.exe".to_string()];
         cfg.ime_comp.exclude = vec!["demo.exe".to_string()];

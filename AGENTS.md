@@ -35,7 +35,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 1. **主线程**：托盘消息循环（`tray.rs`，`Shell_NotifyIconW`），同时承载 `WM_COPYDATA` 跨进程命令。
 2. **检测线程（`run_detector_loop`）**：每 `100ms` 读取输入语言与 CapsLock 状态（`resolve_color`），并仅在前台程序/输入布局或自动切换规则变化时应用目标状态；随后跑文本 caret 探测管线，并按配置的 caret 跟踪间隔复用新鲜位置刷新 overlay。
 
-设置窗口是独立进程（cpui 事件循环）；它持有配置草稿，通过 IPC 让宿主预览/落盘/重启。Raw Input 活动监听独立维护静默时间和按键翻转自动切换的左键松开闸门。
+设置窗口是独立进程（cpui 事件循环）；它持有配置草稿，通过 IPC 让宿主预览/落盘/重启。Raw Input 活动监听独立维护静默时间与左键状态；输入活动仅唤醒检测线程，绝不能直接触发输入模式 SET。
 
 ### 模块职责
 
@@ -44,7 +44,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 | `main.rs` | 线程编排、`SharedState`、`resolve_color`（`caps` 高优覆盖语言色） |
 | `caret_detector.rs` | 五路光标探测管线与只读文档门控 |
 | `ime_detector.rs` | 键盘布局语言码提取、CJK IME 原生/英文态探测、`ImeTracker` 防抖、`caps_lock_on` |
-| `ime_switcher.rs` | 按前台程序、输入布局与规则代数去重的自动切换状态机，按配置下发 IME 消息或模拟 Shift / Ctrl+空格 |
+| `ime_switcher.rs` | 按前台程序、输入布局与规则代数去重的自动切换状态机，按配置下发 IME 消息或 Nova ID 0 mode SET；不得注入 Ctrl/Shift+Space |
 | `ime_comp.rs` & `payload_ime/` | 针对自绘应用的 DLL 注入通道与共享内存读取 |
 | `dpi.rs` | `PER_MONITOR_AWARE_V2` 下的多屏物理坐标与字高换算 |
 | `overlay.rs` | GDI+ 分层窗口绘制与位置更新（按上次状态缓存跳过重复重绘） |
@@ -81,13 +81,14 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 ### 3. 输入语言、CapsLock 与自动切换（`ime_detector.rs` / `ime_switcher.rs`）
 
 - **语言探测两层解耦**：先由 `GetKeyboardLayout` + `GetLocaleInfoW(LOCALE_SISO639LANGNAME)` 取 ISO 639-1 语言码（`ImeTracker` 缓存布局并做连续超时防抖）；对中日韩（`zh`/`ja`/`ko`）等 IME 布局再经 `ImmGetDefaultIMEWnd` + `WM_IME_CONTROL`（`IMC_GETOPENSTATUS` / `IMC_GETCONVERSIONMODE`）以 `IME_CMODE_NATIVE` 区分原生输入态与英文态（英文态统一归为 `en`）。`open==0` 默认判英文以兼容微信假镜像；但若 open 持续为 0 期间观测到 NATIVE 位翻转（小狼毫类 IME），则转为按 `conv` 判定，直到 open 恢复为 1 或切换窗口/布局后重置。
-- **自动切换规则**：`[autoswitch] default_state` 只允许 `zh` / `en`，默认 `zh`；空 `match` 表示所有前台 exe 使用默认状态，命中 `match` 的程序使用相反状态。同一 exe 的多个 HWND/线程按一个应用处理；只按 exe、输入布局或规则代数变化触发一次，子控件焦点、caret 探测和键盘快捷键不触发重复 SET。自动写入仅针对中文主语言布局 `0x004`；英文布局保持英文，日/韩等其他布局不改写。
+- **自动切换规则**：`[autoswitch] default_state` 只允许 `zh` / `en`，默认 `zh`；空 `match` 表示所有前台 exe 使用默认状态，命中 `match` 的程序使用相反状态。per-exe memory 默认关闭；仅 `memory_match` 选中的程序可记忆状态，`memory_minutes` TTL 为 1–1440 分钟，过期立即清理，之后按 `default_state/match`。Nova ID 0 GET、SET 回包和 `wParam=1/2, lParam=0` 全局广播没有可用的 exe 归属，不得写入 per-exe memory。自动 SET 目标只来自有效的选中 app memory 或 Indicator default/match。同一 exe 的多个 HWND/线程按一个应用处理；只按 exe、输入布局或规则代数变化触发，子控件焦点、caret 探测和键盘/快捷键活动均不得触发 SET。自动写入仅针对中文主语言布局 `0x004`；英文布局保持英文，日/韩等其他布局不改写。Nova 观察状态与目标冲突时，应通过同一自动 SET 路径纠正回目标。
+- **自动 SET 与 Caps Lock**：所有自动 mode SET 入口（包括 Nova broadcast/GET 冲突纠正）都必须先关闭 CapsLock 并立即读回确认；失败时取消该 mode SET。重复入口不可重复注入 CapsLock。AutoSwitcher 不可注入 Ctrl/Shift+Space；日志无键码时不得把 Ctrl 事件写成已确认的具体键。不得修改 Nova/Rime active 用户配置。
 - **切换方式（`[autoswitch] method`）**：
   - `"ime"`（默认）：通用 IME 路径，按目标调用 `WM_IME_CONTROL`；请求发送后状态保持未知，直到第一次新鲜 WM readback，并记录实际不匹配。
-  - `"nova"`：使用官方 bounded named-pipe API 的 ID 0 操作 Nova 单一全局输入状态。session 可用时读写实际 Rime `ascii_mode`；无 session 时 GET 返回最近全局状态，SET 更新全局目标并在新 session 创建时应用。目标仍来自 Indicator 的 per-exe 记忆或 default/match。Nova 变化广播只传 `wParam=1/2` 和 `lParam=0`。超时/错误保持未知；不从 WM 镜像或 `open == 0` 推断英文，不回退到 WM。SET 有效但不匹配时显示实际状态，不重复写入。每次 I/O timeout 为 180ms；首个广播前用100ms GET兼容旧 Nova，确认广播支持后以广播为准。Nova 回包按 exe、布局和配置代数校验。
+  - `"nova"`：使用官方 bounded named-pipe API 的 ID 0 操作 Nova 单一全局输入状态。session 可用时读写实际 Rime `ascii_mode`；无 session 时 GET 返回最近全局状态，SET 更新全局目标并在新 session 创建时应用。目标只来自有效的 opt-in per-exe 记忆或 default/match。Nova 变化广播只传 `wParam=1/2` 和 `lParam=0`，且不能归属到当前 exe。超时/错误保持未知；不从 WM 镜像或 `open == 0` 推断英文，不回退到 WM。Nova 状态与 Indicator 目标不匹配时自动 SET 回目标。每次 I/O timeout 为 180ms；首个广播前用100ms GET兼容旧 Nova，确认广播支持后以广播为准。Nova 回包按 exe、布局和配置代数校验。
   - 两种方式共用同一自动切换决策和 80ms 稳定焦点 pending；子控件焦点代数变化不重新计时。Nova pending 按 exe/布局验证，`ime` pending 仍要求原前台窗口稳定。若 Caps Lock 开启，发送中英写入前先单独发送一次 CapsLock 解除大写；若无法关闭，则取消本次中英写入。
   - 文字浮窗优先用真实 caret 坐标；无 caret 时用非只读 UIA Edit/Document 的控件矩形作为 popup anchor。Caret dot 仍只用真实 caret 位置。
-  - `DetectorWorker` 按小写 exe 在进程内记忆已知状态；切换 `ime`/`nova` 时必须清空旧方法记忆，让新方法首轮按 `default_state/match` 决策。
+  - `DetectorWorker` 仅为 opt-in exe 保存带 TTL 的状态。切换 `ime`/`nova` 时保留仍有效且仍被选中的记忆；Nova 全局消息本身不写入 memory。
 
 ### 4. 配置与多屏 DPI
 

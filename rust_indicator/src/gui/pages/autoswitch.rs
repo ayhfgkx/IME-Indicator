@@ -81,6 +81,21 @@ pub fn render(
         if edit.pick.is_some() { picker.start(ui, Destination::AutoswitchMatch); }
     });
 
+    ui.card().disabled(!draft.autoswitch.enable).children(|ui| {
+        ui.text(strings.memory_title);
+        let edit = render_process_match(ui, &mut draft.autoswitch.memory_match, &mut inputs.memory_input, strings.memory_apps, strings);
+        if edit.changed { change.discrete = true; }
+        if edit.pick.is_some() { picker.start(ui, Destination::MemoryMatch); }
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text(strings.memory_ttl);
+            let value = &mut draft.autoswitch.memory_minutes;
+            if ui.number_input(value, 1u32..=1440).step(5).small().w(90).changed() {
+                change.discrete = true;
+            }
+            ui.text(strings.minutes);
+        });
+    });
+
     PageOutcome { change, ..Default::default() }
 }
 

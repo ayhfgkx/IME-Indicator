@@ -55,6 +55,8 @@ enable = true          # 自動切替の初期状態（トレイメニューで�
 default_state = "zh"  # デフォルト入力状態: zh / en
 method = "ime"         # ime: 汎用 WM_IME_CONTROL；nova: Nova active/last session IPC (ascii_mode)
 match = []              # 例外アプリはデフォルトと逆の状態に切替。exe 名のみ、* / ? 可
+memory_match = []       # 選択した exe のみ前回状態を記憶（既定で無効）
+memory_minutes = 30     # exe ごとの記憶 TTL（1～1440 分）
 
 [ime_comp]
 # 注入チャネル: imecomp_payload.dll を注入して IME 変換ウィンドウ（優先）または

@@ -55,6 +55,8 @@ enable = true          # 자동 전환 초기 상태 (트레이 메뉴에서 전
 default_state = "zh"  # 기본 입력 상태: zh / en
 method = "ime"         # ime: 일반 WM_IME_CONTROL; nova: Nova active/last session IPC (ascii_mode)
 match = []              # 예외 앱은 기본 상태의 반대로 전환. exe 파일명만, * / ? 지원
+memory_match = []       # 선택한 exe만 이전 상태 기억 (기본 꺼짐)
+memory_minutes = 30     # exe별 기억 TTL (1~1440분)
 
 [ime_comp]
 # 주입 채널: imecomp_payload.dll 을 주입해 IME 조합창(우선) 또는 후보창 좌표를 읽습니다.

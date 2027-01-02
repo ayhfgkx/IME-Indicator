@@ -11,6 +11,7 @@ use super::locale::GuiStrings;
 pub struct FilterInputs {
     pub match_input: String,
     pub exclude_input: String,
+    pub memory_input: String,
 }
 
 /// 弹窗添加表单的静态描述

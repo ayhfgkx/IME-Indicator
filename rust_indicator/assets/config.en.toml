@@ -55,6 +55,8 @@ enable = true          # Auto-switch state (toggleable via tray menu)
 default_state = "zh"  # Default input state: zh / en
 method = "ime"         # ime: generic WM_IME_CONTROL; nova: Nova active/last session IPC (ascii_mode)
 match = []              # Exception apps switch to the opposite state; exe filenames, * / ? wildcards
+memory_match = []       # Opt-in per-exe mode memory; selected exe filenames only
+memory_minutes = 30     # Per-exe memory TTL (1–1440 minutes)
 
 [ime_comp]
 # Injection channel: injects imecomp_payload.dll to read IME composition (preferred)
