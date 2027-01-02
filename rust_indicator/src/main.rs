@@ -299,6 +299,43 @@ struct PendingNovaBroadcast {
     generation: u64,
     due: Instant,
     mode: NovaMode,
+    automatic: bool,
+}
+
+#[derive(Default)]
+struct NovaCorrectionGate {
+    generation: u64,
+    target: Option<NovaMode>,
+    attempts: u8,
+    next_allowed: Option<Instant>,
+    exhausted_logged: bool,
+}
+
+impl NovaCorrectionGate {
+    fn allow(&mut self, generation: u64, target: NovaMode, now: Instant) -> bool {
+        if self.generation != generation || self.target != Some(target) {
+            *self = Self { generation, target: Some(target), ..Self::default() };
+        }
+        if self.attempts >= 3 {
+            if !self.exhausted_logged {
+                debug!("[nova] corrective SET limit reached for current app/layout/target");
+                self.exhausted_logged = true;
+            }
+            return false;
+        }
+        if self.next_allowed.is_some_and(|due| now < due) {
+            return false;
+        }
+        self.attempts += 1;
+        self.next_allowed = Some(now + Duration::from_millis(250 * u64::from(self.attempts)));
+        true
+    }
+
+    fn confirmed(&mut self, generation: u64, actual: NovaMode) {
+        if self.generation == generation && self.target == Some(actual) {
+            *self = Self::default();
+        }
+    }
 }
 
 struct DetectorWorker {
@@ -338,8 +375,10 @@ struct DetectorWorker {
     nova_broadcast_floor: u64,
     nova_broadcast_seen: bool,
     nova_broadcast_pending: Option<PendingNovaBroadcast>,
+    nova_auto_broadcast_until: Option<(u64, Instant)>,
+    nova_correction_gate: NovaCorrectionGate,
     app_states: HashMap<String, (bool, Instant)>,
-    observed_app_states: HashMap<String, bool>,
+    observed_app_states: HashMap<String, (bool, u64)>,
     auto_set_expected: Option<(String, bool)>,
     visited_apps: HashSet<String>,
 }
@@ -405,6 +444,8 @@ impl DetectorWorker {
             nova_broadcast_floor: 0,
             nova_broadcast_seen: false,
             nova_broadcast_pending: None,
+            nova_auto_broadcast_until: None,
+            nova_correction_gate: NovaCorrectionGate::default(),
             app_states: HashMap::new(),
             observed_app_states: HashMap::new(),
             auto_set_expected: None,
@@ -441,6 +482,8 @@ impl DetectorWorker {
             self.nova_set_context = None;
             self.nova_broadcast_seen = false;
             self.nova_broadcast_pending = None;
+            self.nova_auto_broadcast_until = None;
+            self.nova_correction_gate = NovaCorrectionGate::default();
             self.ime_detector = ImeDetector::new();
             self.pending_switch = None;
             self.ime_state_unconfirmed = true;
@@ -550,6 +593,9 @@ impl DetectorWorker {
                         Ok(Some(mode)) => {
                             let changed = self.nova_cache.is_none_or(|cache| cache.mode != mode);
                             self.nova_cache = Some(NovaCache { generation: reply.generation, timestamp: Instant::now(), mode });
+                            if let Some(key) = app_key.as_ref() {
+                                record_observed_app_state(&mut self.observed_app_states, key, mode == NovaMode::Chinese, reply.generation);
+                            }
                             self.ime_state_unconfirmed = false;
                             self.ime_detail = format!("Nova global ascii_mode：{mode:?}");
                             if changed { debug!("[nova] GET confirmed global mode={mode:?}"); }
@@ -595,7 +641,10 @@ impl DetectorWorker {
                             generation: nova_generation,
                             due: Instant::now() + Duration::from_millis(100),
                             mode,
+                            automatic: self.nova_auto_broadcast_until.is_some_and(|(generation, expires)|
+                                generation == nova_generation && Instant::now() <= expires),
                         });
+                        self.nova_auto_broadcast_until = None;
                         debug!("[nova] global mode broadcast queued for stability mode={mode:?} delay_ms=100");
                     }
                     _ => {
@@ -617,12 +666,22 @@ impl DetectorWorker {
                 self.nova_broadcast_pending = None;
                 let timestamp = Instant::now();
                 let mode = pending.mode;
+                let automatic = pending.automatic;
                 self.nova_cache = Some(NovaCache { generation: nova_generation, timestamp, mode });
                 self.nova_last_get = Some((nova_generation, timestamp));
                 self.current_lang = nova_mode_lang(mode);
                 self.ime_state_unconfirmed = false;
                 self.ime_detail = format!("Nova global mode broadcast：{mode:?}");
-                debug!("[nova] stable global mode={mode:?} observed; global broadcast is not attributed to an exe");
+                if let Some(key) = app_key.as_ref() {
+                    if observe_nova_broadcast(
+                        &mut self.observed_app_states, &mut self.app_states, key,
+                        mode == NovaMode::Chinese, nova_generation, timestamp, memory_ttl,
+                        cfg.autoswitch.remembers(key), automatic,
+                    ) {
+                        debug!("[nova] stable user mode change remembered app={key} ttl_minutes={}", cfg.autoswitch.memory_minutes);
+                    }
+                }
+                debug!("[nova] stable global mode={mode:?} observed for current app/layout automatic={automatic}");
             }
         }
         if !is_nova {
@@ -697,6 +756,7 @@ impl DetectorWorker {
                         if self.nova.submit(self.nova_request_id, nova_generation, self.monitor.focus_generation(),
                             NovaOperation::Set { target: if pending.target { NovaMode::Chinese } else { NovaMode::English } }) {
                             self.nova_busy = true;
+                            self.nova_auto_broadcast_until = Some((nova_generation, Instant::now() + Duration::from_secs(2)));
                             self.nova_cache = None;
                             self.nova_last_get = None;
                             self.ime_state_unconfirmed = true;
@@ -743,6 +803,12 @@ impl DetectorWorker {
                 Ok(Some(actual)) => {
                     actual_set_readback = true;
                     self.nova_cache = Some(NovaCache { generation: nova_generation, timestamp: replied_at, mode: actual });
+                    if let Some(key) = app_key.as_ref() {
+                        record_observed_app_state(&mut self.observed_app_states, key, actual == NovaMode::Chinese, nova_generation);
+                    }
+                    if actual == target {
+                        self.nova_correction_gate.confirmed(nova_generation, actual);
+                    }
                     lang = nova_mode_lang(actual);
                     state_known = true;
                     self.current_lang = lang;
@@ -978,7 +1044,10 @@ impl DetectorWorker {
             let key = context.exe.as_deref().unwrap_or("").to_lowercase();
             let rule_target = cfg.autoswitch.default_is_zh() ^ cfg.autoswitch.allows(&key);
             let target = remembered_state.unwrap_or(rule_target);
-            if (cache.mode == NovaMode::Chinese) != target {
+            let target_mode = if target { NovaMode::Chinese } else { NovaMode::English };
+            if cache.mode == target_mode {
+                self.nova_correction_gate.confirmed(nova_generation, cache.mode);
+            } else if self.nova_correction_gate.allow(nova_generation, target_mode, Instant::now()) {
                 self.pending_switch = Some(PendingSwitch {
                     method: SwitchMethod::Nova,
                     target,
@@ -990,7 +1059,7 @@ impl DetectorWorker {
                     retry_count: 0,
                     suppress_stale_nova: false,
                 });
-                debug!("[nova] global mode conflicts with Indicator target; corrective SET scheduled app={key}");
+                debug!("[nova] global mode conflicts with Indicator target; bounded corrective SET scheduled app={key}");
             }
         }
         if state_known && cfg.autoswitch.method == SwitchMethod::Ime && !decision_scheduled
@@ -998,11 +1067,11 @@ impl DetectorWorker {
             && let Some(key) = app_key.as_ref()
         {
             let state = lang == LangCode::ZH;
-            let previous = self.observed_app_states.insert(key.clone(), state);
+            let changed = record_observed_app_state(&mut self.observed_app_states, key, state, nova_generation);
             let auto_write = self.auto_set_expected.as_ref().is_some_and(|(exe, _)| exe.eq_ignore_ascii_case(key));
             if auto_write {
                 self.auto_set_expected = None;
-            } else if previous.is_some_and(|old| old != state) && cfg.autoswitch.remembers(key) {
+            } else if changed && cfg.autoswitch.remembers(key) {
                 // A mode transition observed through this foreground app's WM IME state is attributable to it.
                 self.app_states.insert(key.clone(), (state, Instant::now() + memory_ttl));
             }
@@ -1169,6 +1238,35 @@ fn switch_context_matches(method: SwitchMethod, expected: &ForegroundSnapshot, c
         SwitchMethod::Ime => ime_switcher::same_foreground_context(expected, current),
         SwitchMethod::Nova => ime_switcher::same_app_context(expected, current),
     }
+}
+
+fn observe_nova_broadcast(
+    observed: &mut HashMap<String, (bool, u64)>,
+    app_states: &mut HashMap<String, (bool, Instant)>,
+    key: &str,
+    state: bool,
+    generation: u64,
+    now: Instant,
+    ttl: Duration,
+    selected: bool,
+    automatic: bool,
+) -> bool {
+    let changed = record_observed_app_state(observed, key, state, generation);
+    if changed && selected && !automatic {
+        app_states.insert(key.to_string(), (state, now + ttl));
+        return true;
+    }
+    false
+}
+
+fn record_observed_app_state(
+    observed: &mut HashMap<String, (bool, u64)>,
+    key: &str,
+    state: bool,
+    generation: u64,
+) -> bool {
+    let previous = observed.insert(key.to_string(), (state, generation));
+    previous.is_some_and(|(old, old_generation)| old_generation == generation && old != state)
 }
 
 fn remembered_app_state(
@@ -1371,7 +1469,7 @@ fn set_dpi_awareness() {
 
 #[cfg(test)]
 mod popup_signature_tests {
-    use super::{nova_mode_lang, popup_focus_entered, popup_label, popup_signature_changed, popup_state_known, should_cache_caret_position, remembered_app_state, snapshots_match};
+    use super::{nova_mode_lang, observe_nova_broadcast, popup_focus_entered, popup_label, popup_signature_changed, popup_state_known, should_cache_caret_position, remembered_app_state, snapshots_match, NovaCorrectionGate};
     use crate::ime_detector::LangCode;
     use crate::ime_switcher::nova_control::NovaMode;
     use crate::win_ctx::ForegroundSnapshot;
@@ -1495,6 +1593,40 @@ mod popup_signature_tests {
     fn nova_mode_mapping_uses_only_real_ascii_mode_values() {
         assert_eq!(nova_mode_lang(NovaMode::Chinese), LangCode::ZH);
         assert_eq!(nova_mode_lang(NovaMode::English), LangCode::EN);
+    }
+
+    #[test]
+    fn nova_broadcast_memory_requires_selected_changed_state_and_same_generation() {
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut observed = HashMap::new();
+        let mut memory = HashMap::new();
+        assert!(!observe_nova_broadcast(&mut observed, &mut memory, "editor.exe", false, 7, now, Duration::from_secs(30), true, false));
+        assert!(observe_nova_broadcast(&mut observed, &mut memory, "editor.exe", true, 7, now, Duration::from_secs(30), true, false));
+        assert_eq!(remembered_app_state(&memory, "editor.exe", now), Some(true));
+        assert_eq!(remembered_app_state(&memory, "editor.exe", now + Duration::from_secs(30)), None);
+
+        assert!(!observe_nova_broadcast(&mut observed, &mut memory, "other.exe", false, 7, now, Duration::from_secs(30), false, false));
+        assert!(!observe_nova_broadcast(&mut observed, &mut memory, "auto.exe", false, 7, now, Duration::from_secs(30), true, true));
+        assert!(!observe_nova_broadcast(&mut observed, &mut memory, "editor.exe", false, 8, now, Duration::from_secs(30), true, false));
+        assert_eq!(remembered_app_state(&memory, "other.exe", now), None);
+        assert_eq!(remembered_app_state(&memory, "auto.exe", now), None);
+    }
+
+    #[test]
+    fn nova_correction_has_three_attempts_with_increasing_backoff() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut gate = NovaCorrectionGate::default();
+        assert!(gate.allow(4, NovaMode::English, now));
+        assert!(!gate.allow(4, NovaMode::English, now + Duration::from_millis(100)));
+        assert!(gate.allow(4, NovaMode::English, now + Duration::from_millis(250)));
+        assert!(gate.allow(4, NovaMode::English, now + Duration::from_millis(750)));
+        assert!(!gate.allow(4, NovaMode::English, now + Duration::from_secs(2)));
+        gate.confirmed(4, NovaMode::English);
+        assert!(gate.allow(4, NovaMode::English, now + Duration::from_secs(2)));
+        assert!(gate.allow(5, NovaMode::Chinese, now));
     }
 
     #[test]

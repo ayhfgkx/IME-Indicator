@@ -101,7 +101,29 @@ pub fn ensure_caps_lock_off() -> bool {
         let release = [key(true)];
         unsafe { SendInput(&release, std::mem::size_of::<INPUT>() as i32) };
     }
-    sent > 0 && !crate::win_ctx::caps_lock_on()
+    if sent != inputs.len() as u32 {
+        log::error!("[ime_switcher] Caps Lock key event was only partially accepted; mode SET cancelled");
+        return false;
+    }
+    let confirmed = confirm_caps_lock_off(crate::win_ctx::caps_lock_on, || {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    });
+    if !confirmed {
+        log::error!("[ime_switcher] Caps Lock remained on after 200ms confirmation; mode SET cancelled");
+    }
+    confirmed
+}
+
+fn confirm_caps_lock_off(mut is_on: impl FnMut() -> bool, mut wait: impl FnMut()) -> bool {
+    for attempt in 0..20 {
+        if !is_on() {
+            return true;
+        }
+        if attempt < 19 {
+            wait();
+        }
+    }
+    false
 }
 
 /// Return the native conversion mode while preserving unrelated IME bits.
@@ -128,7 +150,7 @@ pub fn apply_generic_ime(ctx: &ForegroundSnapshot, native: bool) -> SwitchOutcom
 
 #[cfg(test)]
 mod tests {
-    use super::{native_conversion_mode, same_app_context, same_foreground_context, supports_chinese_layout, switch_key, target_is_native, AutoSwitcher};
+    use super::{confirm_caps_lock_off, native_conversion_mode, same_app_context, same_foreground_context, supports_chinese_layout, switch_key, target_is_native, AutoSwitcher};
     use crate::win_ctx::ForegroundSnapshot;
     use windows::Win32::Foundation::HWND;
 
@@ -147,6 +169,27 @@ mod tests {
             langid: primary_lang,
             primary_lang,
         }
+    }
+
+    #[test]
+    fn caps_lock_confirmation_waits_boundedly_without_sending_another_toggle() {
+        let mut reads = 0;
+        let mut waits = 0;
+        assert!(confirm_caps_lock_off(|| {
+            reads += 1;
+            reads < 4
+        }, || waits += 1));
+        assert_eq!(reads, 4);
+        assert_eq!(waits, 3);
+
+        reads = 0;
+        waits = 0;
+        assert!(!confirm_caps_lock_off(|| {
+            reads += 1;
+            true
+        }, || waits += 1));
+        assert_eq!(reads, 20);
+        assert_eq!(waits, 19);
     }
 
     #[test]

@@ -14,15 +14,15 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, VK_CAPITAL};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageTimeoutW,
-    GUITHREADINFO, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_SHOW,
+    AttachThreadInput, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+    SendMessageTimeoutW, GUITHREADINFO, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_SHOW,
 };
 
 /// IME 控制消息与转换模式位（供状态探测与自动切换共用）
@@ -48,9 +48,24 @@ pub fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 检测大写锁定（CapsLock）是否处于开启状态
+/// Read the toggle state from the foreground input queue, which owns keyboard messages.
 pub fn caps_lock_on() -> bool {
-    unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let foreground_thread = if foreground.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        let current_thread = GetCurrentThreadId();
+        let attached = foreground_thread != 0 && foreground_thread != current_thread
+            && AttachThreadInput(current_thread, foreground_thread, true).is_ok();
+        let enabled = (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0;
+        if attached {
+            let _ = AttachThreadInput(current_thread, foreground_thread, false);
+        }
+        enabled
+    }
 }
 
 /// 转为以 `\0` 结尾的 UTF-16 缓冲区（供 Win32 W 版本 API 使用）
