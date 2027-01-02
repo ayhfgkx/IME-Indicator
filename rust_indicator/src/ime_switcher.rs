@@ -229,7 +229,6 @@ mod tests {
         assert!(state.update(Some(&app), true, false, true, 1, 0, None, 0).is_none());
         assert!(state.update(Some(&app), true, false, true, 1, 0, Some(second), 0).is_none());
         app.fore = HWND(11usize as *mut _);
-        app.tid = 44;
         assert!(state.update(Some(&app), true, false, true, 1, 0, Some(second), 0).is_none());
         app.exe = Some("editor.exe".into());
         assert!(state.update(Some(&app), true, false, true, 1, 0, Some(second), 0).is_some());
@@ -263,7 +262,6 @@ mod tests {
         app.ime_focus_hwnd = HWND(22usize as *mut _);
         assert!(state.update(Some(&app), true, false, true, 1, 11, Some(HWND(21usize as *mut _)), 0).is_none());
         app.fore = HWND(11usize as *mut _);
-        app.tid = 12;
         assert!(state.update(Some(&app), true, false, true, 1, 12, Some(HWND(22usize as *mut _)), 0).is_none());
         app.exe = Some("other.exe".into());
         assert!(state.update(Some(&app), true, false, true, 1, 13, Some(HWND(22usize as *mut _)), 0).is_some());
