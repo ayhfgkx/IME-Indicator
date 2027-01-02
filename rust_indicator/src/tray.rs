@@ -48,12 +48,14 @@ pub struct TrayActions {
     pub toggle_autostart: fn() -> Result<(), String>,
     pub open_settings: fn(),
     pub on_ipc_command: Box<dyn Fn(IpcCommand) -> bool>,
+    pub on_nova_mode_changed: Box<dyn Fn(u32, u32)>,
 }
 
 struct TrayState {
     icon: HICON,
     icon_added: AtomicBool,
     taskbar_created_msg: u32,
+    nova_input_mode_changed_msg: u32,
     actions: TrayActions,
 }
 
@@ -76,10 +78,12 @@ impl TrayManager {
             RegisterClassW(&wnd_class);
 
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            let nova_input_mode_changed_msg = RegisterWindowMessageW(w!("NovaAsciiModeChanged"));
             let state_ptr = Box::into_raw(Box::new(TrayState {
                 icon,
                 icon_added: AtomicBool::new(false),
                 taskbar_created_msg,
+                nova_input_mode_changed_msg,
                 actions,
             }));
 
@@ -240,6 +244,13 @@ unsafe extern "system" fn window_proc(
     if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
         state.icon_added.store(false, Ordering::SeqCst);
         sync_tray_icon(hwnd, state);
+        return LRESULT(0);
+    }
+    if state.nova_input_mode_changed_msg != 0 && msg == state.nova_input_mode_changed_msg {
+        let mode = wparam.0 as u32;
+        if mode == 1 || mode == 2 {
+            (state.actions.on_nova_mode_changed)(mode, lparam.0 as u32);
+        }
         return LRESULT(0);
     }
 

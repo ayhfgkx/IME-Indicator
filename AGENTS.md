@@ -84,7 +84,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 - **自动切换规则**：`[autoswitch] default_state` 只允许 `zh` / `en`，默认 `zh`；空 `match` 表示所有前台 exe 使用默认状态，命中 `match` 的程序使用相反状态。同一 exe 的多个 HWND/线程按一个应用处理；按 exe、输入布局或规则代数变化触发一次，不按轮询反复覆盖手动切换。自动写入仅针对中文主语言布局 `0x004`；英文布局保持英文，日/韩等其他布局不改写。
 - **切换方式（`[autoswitch] method`）**：
   - `"ime"`（默认）：通用 IME 路径，按目标调用 `WM_IME_CONTROL`；请求发送后状态保持未知，直到第一次新鲜 WM readback，并记录实际不匹配。
-  - `"nova"`：使用 `nova_control` 官方 bounded named-pipe API 操作 Nova active/last session 的 Rime `ascii_mode`。自动切换目标来自 per-exe 记忆或 default/match；焦点稳定后直接 SET，不等待 active/last GET。首次应用在 SET 回包前保持未知，避免把上一应用的 ID 0 状态显示成当前态。SET 回包是唯一确认来源；None/error 最多重试一次，不从 WM 镜像或 `open == 0` 推断英文，不回退到 WM。有效但不匹配时显示实际状态，不再重写。每次 I/O timeout 为 180ms；空闲状态变化以 100ms 间隔 GET 核对。Nova 回包按 exe、输入语言/布局和配置代数校验，同一 exe 的窗口/线程变化不丢弃。
+  - `"nova"`：使用 `nova_control` 官方 bounded named-pipe API 操作 Nova active/last session 的 Rime `ascii_mode`。自动切换目标来自 per-exe 记忆或 default/match；焦点稳定后直接 SET，不等待 active/last GET。首次应用在 SET 回包前保持未知，避免把上一应用的 ID 0 状态显示成当前态。SET 回包是唯一确认来源；None/error 最多重试一次，不从 WM 镜像或 `open == 0` 推断英文，不回退到 WM。有效但不匹配时显示实际状态，不再重写。每次 I/O timeout 为 180ms；Nova active/last 变化通过 registered-message 广播即时送达，100ms GET 用于启动与丢消息兜底。Nova 回包按 exe、输入语言/布局和配置代数校验，同一 exe 的窗口/线程变化不丢弃。
   - 两种方式共用同一自动切换决策和 80ms 稳定焦点 pending；子控件焦点代数变化不重新计时。Nova pending 按 exe/布局验证，`ime` pending 仍要求原前台窗口稳定。若 Caps Lock 开启，发送中英写入前先单独发送一次 CapsLock 解除大写；若无法关闭，则取消本次中英写入。
   - 文字浮窗优先用真实 caret 坐标；无 caret 时用非只读 UIA Edit/Document 的控件矩形作为 popup anchor。Caret dot 仍只用真实 caret 位置。
   - `DetectorWorker` 按小写 exe 在进程内记忆已知状态；切换 `ime`/`nova` 时必须清空旧方法记忆，让新方法首轮按 `default_state/match` 决策。

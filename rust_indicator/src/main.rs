@@ -22,7 +22,7 @@ mod win_ctx;
 
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -91,6 +91,9 @@ fn main() {
     let shared = Arc::new(SharedState {
         running: AtomicBool::new(true),
         auto_switch: auto_switch.clone(),
+        nova_broadcast_mode: AtomicU32::new(0),
+        nova_broadcast_session: AtomicU32::new(0),
+        nova_broadcast_seq: AtomicU64::new(0),
         foreground_elevated: AtomicBool::new(false),
     });
 
@@ -110,6 +113,8 @@ fn main() {
     let auto_switch_ipc = auto_switch.clone();
     let tray_enable = Arc::new(AtomicBool::new(cfg.tray.enable));
     let tray_enable_ipc = tray_enable.clone();
+    let nova_broadcast_shared = shared.clone();
+    let nova_broadcast_monitor = monitor.clone();
     let actions = TrayActions {
         auto_switch,
         tray_enable,
@@ -139,6 +144,12 @@ fn main() {
             ipc::IpcCommand::RestartHost => false,
             // 与 RestartHost 一样由托盘 WM_COPYDATA 分支直接处理，不会落到此处
             ipc::IpcCommand::RestartHostElevated => false,
+        }),
+        on_nova_mode_changed: Box::new(move |mode, session_id| {
+            nova_broadcast_shared.nova_broadcast_session.store(session_id, Ordering::Relaxed);
+            nova_broadcast_shared.nova_broadcast_mode.store(mode, Ordering::Relaxed);
+            nova_broadcast_shared.nova_broadcast_seq.fetch_add(1, Ordering::Release);
+            nova_broadcast_monitor.wake_detector_loop();
         }),
     };
     let mut tray = TrayManager::new(icon, actions);
@@ -232,6 +243,10 @@ fn sync_runtime_on_commit(
 struct SharedState {
     running: AtomicBool,
     auto_switch: Arc<AtomicBool>,
+    /// Latest Nova active/last broadcast state and arrival sequence.
+    nova_broadcast_mode: AtomicU32,
+    nova_broadcast_session: AtomicU32,
+    nova_broadcast_seq: AtomicU64,
     /// 前台是否为高权限/受保护窗口（UIPI 会拦截低权限全局钩子事件，此时暂停事件休眠保持活跃轮询）
     foreground_elevated: AtomicBool,
 }
@@ -314,6 +329,8 @@ struct DetectorWorker {
     nova_cache: Option<NovaCache>,
     nova_last_get: Option<(u64, Instant)>,
     nova_set_context: Option<PendingSwitch>,
+    nova_broadcast_seq_seen: u64,
+    nova_broadcast_floor: u64,
     app_states: HashMap<String, bool>,
     visited_apps: HashSet<String>,
 }
@@ -375,6 +392,8 @@ impl DetectorWorker {
             nova_cache: None,
             nova_last_get: None,
             nova_set_context: None,
+            nova_broadcast_seq_seen: 0,
+            nova_broadcast_floor: 0,
             app_states: HashMap::new(),
             visited_apps: HashSet::new(),
         }
@@ -494,12 +513,12 @@ impl DetectorWorker {
             self.watcher.last_gen.hash(&mut hasher);
             hasher.finish()
         };
-        // ID 0 is scoped to the top-level active/last session; child focus changes
-        // do not invalidate a GET or SET reply for the same foreground window.
+        // ID 0 is scoped to the active/last per-exe context; same-app HWND changes
+        // do not invalidate a GET/SET reply.
         let mut nova_set_reply = None;
         while let Some(reply) = self.nova.poll() {
             self.nova_busy = false;
-            let generation_current = reply.generation == nova_generation;
+            let generation_current = reply.generation == nova_generation && reply.id > self.nova_broadcast_floor;
             if is_nova && generation_current {
                 match reply.operation {
                     NovaOperation::Get => match reply.result {
@@ -531,6 +550,41 @@ impl DetectorWorker {
                 }
                 debug!("[nova] discarded stale reply id={} operation={:?} request_generation={} current_generation={} request_focus={} current_focus={} method_nova={is_nova}",
                     reply.id, reply.operation, reply.generation, nova_generation, reply.focus_generation, focus_generation);
+            }
+        }
+        let broadcast_seq = self.shared.nova_broadcast_seq.load(Ordering::Acquire);
+        if broadcast_seq != self.nova_broadcast_seq_seen {
+            self.nova_broadcast_seq_seen = broadcast_seq;
+            self.nova_broadcast_floor = self.nova_request_id;
+            let broadcast_mode = self.shared.nova_broadcast_mode.load(Ordering::Relaxed);
+            let broadcast_session = self.shared.nova_broadcast_session.load(Ordering::Relaxed);
+            if is_nova {
+                let timestamp = Instant::now();
+                match broadcast_mode {
+                    1 | 2 => {
+                        let mode = if broadcast_mode == 1 { NovaMode::Chinese } else { NovaMode::English };
+                        self.nova_cache = Some(NovaCache { generation: nova_generation, timestamp, mode });
+                        self.nova_last_get = Some((nova_generation, timestamp));
+                        self.current_lang = nova_mode_lang(mode);
+                        self.ime_state_unconfirmed = false;
+                        self.ime_detail = format!("Nova active/last broadcast：{mode:?}");
+                        let set_app = self.nova_set_context.as_ref()
+                            .filter(|context| context.config_generation == self.watcher.last_gen
+                                && snap.as_ref().is_some_and(|current| ime_switcher::same_app_context(&context.snapshot, current)))
+                            .and_then(|context| context.snapshot.exe.as_deref())
+                            .map(str::to_lowercase);
+                        if let Some(key) = set_app {
+                            self.app_states.insert(key, mode == NovaMode::Chinese);
+                        }
+                        debug!("[nova] broadcast received active/last mode={mode:?} session={broadcast_session}");
+                    }
+                    _ => {
+                        self.nova_cache = None;
+                        self.ime_state_unconfirmed = true;
+                        self.ime_detail = "Nova broadcast reported unknown mode".into();
+                        debug!("[nova] broadcast received unknown mode session={broadcast_session}");
+                    }
+                }
             }
         }
         if !is_nova {

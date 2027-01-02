@@ -289,6 +289,14 @@ impl ActivityMonitor {
         self.wake.activity_generation.load(Ordering::Acquire)
     }
 
+    /// Wake the detector loop for non-focus state updates such as Nova broadcasts.
+    pub fn wake_detector_loop(&self) {
+        self.wake.notify_activity();
+        if !self.wake.focus_event.0.is_invalid() {
+            unsafe { let _ = SetEvent(self.wake.focus_event.0); }
+        }
+    }
+
     /// 前台和焦点 WinEvent 的代数，不受普通键鼠活动影响。
     pub fn focus_generation(&self) -> u64 {
         self.wake.focus_generation.load(Ordering::Acquire)

@@ -31,13 +31,14 @@ pub struct Request {
 }
 #[derive(Clone, Copy)]
 pub struct NumericProbe {
-    pub pos: Option<CaretPos>, pub source: DetectionSource, pub readonly_doc: bool,
+    pub pos: Option<CaretPos>, pub popup_anchor: Option<CaretPos>,
+    pub source: DetectionSource, pub readonly_doc: bool,
     pub held: bool, pub focus: Option<usize>,
 }
 impl NumericProbe {
     pub fn editable_pos(&self) -> Option<CaretPos> { if self.readonly_doc { None } else { self.pos } }
     pub fn editable_focus(&self) -> Option<usize> {
-        if self.held || self.editable_pos().is_none() { None } else { self.focus }
+        if self.held || (self.editable_pos().is_none() && self.popup_anchor.is_none()) { None } else { self.focus }
     }
 }
 pub struct ResultItem { pub request: Request, pub completed: Instant, pub probe: NumericProbe }
@@ -83,7 +84,8 @@ impl AsyncCaret {
                     None
                 } else {
                     let probe = detector.probe(snap.as_ref(), &request.methods, request.ime_comp_allowed);
-                    let numeric = NumericProbe { pos: probe.pos, source: probe.source, readonly_doc: probe.readonly_doc,
+                    let numeric = NumericProbe { pos: probe.pos, popup_anchor: probe.popup_anchor,
+                        source: probe.source, readonly_doc: probe.readonly_doc,
                         held: probe.held, focus: probe.focus_hwnd.map(|h| h.0 as usize) };
                     let completed = Instant::now();
                     let after = ForegroundSnapshot::capture();
@@ -158,9 +160,23 @@ mod tests {
     }
     fn result(id: u64) -> ResultItem {
         ResultItem { request: request(id), completed: Instant::now(),
-            probe: NumericProbe { pos: Some((1, 2, 3)), source: DetectionSource::GuiInfo,
-                readonly_doc: false, held: false, focus: Some(2) } }
+            probe: NumericProbe { pos: Some((1, 2, 3)), popup_anchor: Some((1, 2, 3)),
+                source: DetectionSource::GuiInfo, readonly_doc: false, held: false, focus: Some(2) } }
     }
+    #[test]
+    fn popup_anchor_preserves_edit_focus_without_a_caret() {
+        let probe = NumericProbe {
+            pos: None,
+            popup_anchor: Some((20, 30, 18)),
+            source: DetectionSource::None,
+            readonly_doc: false,
+            held: false,
+            focus: Some(7),
+        };
+        assert_eq!(probe.editable_pos(), None);
+        assert_eq!(probe.editable_focus(), Some(7));
+    }
+
     #[test]
     fn pending_latest_wins_and_method_order_is_preserved() {
         let worker = isolated();
