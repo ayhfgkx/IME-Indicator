@@ -21,9 +21,15 @@ use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, VK_CAPITAL};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AttachThreadInput, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
-    SendMessageTimeoutW, GUITHREADINFO, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_SHOW,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageTimeoutW,
+    GUITHREADINFO, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_SHOW,
 };
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: windows::Win32::Foundation::BOOL)
+        -> windows::Win32::Foundation::BOOL;
+}
 
 /// IME 控制消息与转换模式位（供状态探测与自动切换共用）
 pub const WM_IME_CONTROL: u32 = 0x283;
@@ -59,10 +65,11 @@ pub fn caps_lock_on() -> bool {
         };
         let current_thread = GetCurrentThreadId();
         let attached = foreground_thread != 0 && foreground_thread != current_thread
-            && AttachThreadInput(current_thread, foreground_thread, true).is_ok();
+            && AttachThreadInput(current_thread, foreground_thread, windows::Win32::Foundation::BOOL(1))
+                != windows::Win32::Foundation::BOOL(0);
         let enabled = (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0;
         if attached {
-            let _ = AttachThreadInput(current_thread, foreground_thread, false);
+            let _ = AttachThreadInput(current_thread, foreground_thread, windows::Win32::Foundation::BOOL(0));
         }
         enabled
     }
