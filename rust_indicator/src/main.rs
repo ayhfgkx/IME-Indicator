@@ -307,7 +307,7 @@ struct DetectorWorker {
     fresh_caret_pos: Option<CaretPos>,
     caret_focus_generation: u64,
     pending_switch: Option<PendingSwitch>,
-    last_log: (DetectionSource, Option<(i32, i32)>, bool, LangCode, String, bool),
+    last_log: (DetectionSource, Option<(i32, i32)>, Option<CaretPos>, bool, LangCode, String, bool),
     nova: AsyncNova,
     nova_busy: bool,
     nova_request_id: u64,
@@ -362,6 +362,7 @@ impl DetectorWorker {
             pending_switch: None,
             last_log: (
                 DetectionSource::None,
+                None,
                 None,
                 false,
                 LangCode::EN,
@@ -438,7 +439,8 @@ impl DetectorWorker {
             || method != SwitchMethod::Nova || !auto_enabled
             || pending.config_generation != config_generation
             || !ForegroundSnapshot::capture().as_ref()
-                .is_some_and(|current| ime_switcher::same_foreground_context(&pending.snapshot, current))
+                .is_some_and(|current| ime_switcher::same_app_context(&pending.snapshot, current)
+                    && ime_switcher::current_keyboard_layout(current.tid) == pending.keyboard_layout)
         {
             return;
         }
@@ -480,13 +482,11 @@ impl DetectorWorker {
         let is_nova = cfg.autoswitch.method == SwitchMethod::Nova;
         let wm_lang = if is_nova { self.ime_detector.cached_lang().unwrap_or(self.current_lang) } else { self.ime_detector.detect(snap.as_ref()) };
         let raw = self.ime_detector.raw_observation();
-        // GET cache is scoped to the top-level window/layout, not child controls;
-        // this avoids a transient '?' when moving between edit fields in one window.
+        // ID 0 and per-exe memory follow the application, not its individual top-level HWND/thread.
         let nova_generation = {
             let mut hasher = DefaultHasher::new();
-            foreground_id.hash(&mut hasher);
             if let Some(context) = snap.as_ref() {
-                context.tid.hash(&mut hasher);
+                context.exe.as_ref().map(|exe| exe.to_lowercase()).hash(&mut hasher);
                 context.langid.hash(&mut hasher);
                 context.primary_lang.hash(&mut hasher);
                 ime_switcher::current_keyboard_layout(context.tid).hash(&mut hasher);
@@ -551,7 +551,7 @@ impl DetectorWorker {
             }
             SwitchMethod::Nova => {
                 let fresh = self.nova_cache.filter(|cache| cache.generation == nova_generation && cache.timestamp.elapsed() <= Duration::from_millis(500));
-                let get_due = self.nova_last_get.is_none_or(|(generation, at)| generation != nova_generation || at.elapsed() >= Duration::from_millis(250));
+                let get_due = self.nova_last_get.is_none_or(|(generation, at)| generation != nova_generation || at.elapsed() >= Duration::from_millis(100));
                 if !self.nova_busy && get_due && nova_set_reply.is_none() && !defer_nova_get_for_switch {
                     self.nova_request_id = self.nova_request_id.wrapping_add(1);
                     self.nova_busy = self.nova.submit(self.nova_request_id, nova_generation, focus_generation, NovaOperation::Get);
@@ -575,13 +575,16 @@ impl DetectorWorker {
             let live_snap = ForegroundSnapshot::capture();
             let context_valid = cfg.autoswitch.method == pending.method && auto
                 && pending.config_generation == self.watcher.last_gen
-                && ime_switcher::current_keyboard_layout(pending.snapshot.tid) == pending.keyboard_layout
-                && live_snap.as_ref().is_some_and(|current| ime_switcher::same_foreground_context(&pending.snapshot, current));
+                && live_snap.as_ref().is_some_and(|current| {
+                    switch_context_matches(pending.method, &pending.snapshot, current)
+                        && ime_switcher::current_keyboard_layout(current.tid) == pending.keyboard_layout
+                });
             if !context_valid {
                 debug!("[ime_switcher] pending switch cancelled before send reason=context-changed app={}", pending.snapshot.exe.as_deref().unwrap_or("?"));
             } else if Instant::now() >= pending.due {
                 let still_current = ForegroundSnapshot::capture().as_ref()
-                    .is_some_and(|current| ime_switcher::same_foreground_context(&pending.snapshot, current));
+                    .is_some_and(|current| switch_context_matches(pending.method, &pending.snapshot, current)
+                        && ime_switcher::current_keyboard_layout(current.tid) == pending.keyboard_layout);
                 if pending.method == SwitchMethod::Nova && still_current {
                     if pending.created.elapsed() > Duration::from_secs(2) {
                         self.ime_state_unconfirmed = true;
@@ -802,14 +805,21 @@ impl DetectorWorker {
                 p.editable_pos()
             }
         });
+        let popup_pos = probe.as_ref().and_then(|p| {
+            if p.held && focus_generation != self.caret_focus_generation {
+                None
+            } else {
+                p.popup_anchor.or_else(|| p.editable_pos())
+            }
+        });
         let source = probe.as_ref().map_or(DetectionSource::None, |p| p.source);
         let readonly = probe.as_ref().is_some_and(|p| p.readonly_doc);
         let raw_xy = probe.as_ref().and_then(|p| p.pos).map(|p| (p.0, p.1));
-        let log_key = (source, raw_xy, readonly, lang, exe.to_string(), state_known);
+        let log_key = (source, raw_xy, popup_pos, readonly, lang, exe.to_string(), state_known);
         if log_key != self.last_log {
             self.last_log = log_key;
             let state = if state_known { lang.as_str() } else { "?" };
-            debug!("[caret] 程序={exe} 来源={source:?} 位置={raw_xy:?} 只读={readonly} method={:?} state={state} auto={auto}", cfg.autoswitch.method);
+            debug!("[caret] 程序={exe} 来源={source:?} 位置={raw_xy:?} popup_anchor={popup_pos:?} 只读={readonly} method={:?} state={state} auto={auto}", cfg.autoswitch.method);
         }
 
         let app_matches = snap
@@ -829,7 +839,7 @@ impl DetectorWorker {
         if let Some((rule_target, ctx)) = post_decision {
             let target = remembered_state.unwrap_or(rule_target);
             let still_current = ForegroundSnapshot::capture().as_ref()
-                .is_some_and(|current| ime_switcher::same_foreground_context(ctx, current));
+                .is_some_and(|current| switch_context_matches(cfg.autoswitch.method, ctx, current));
             if !still_current {
                 debug!("[ime_switcher] foreground changed; decision cancelled");
                 self.switcher.failed(ctx, post_decision_generation);
@@ -852,7 +862,10 @@ impl DetectorWorker {
                     SwitchMethod::Ime => "generic IME 请求等待 80ms 焦点稳定".into(),
                     SwitchMethod::Nova => "Nova session IPC 请求等待 80ms 焦点稳定".into(),
                 };
-                debug!("[ime_switcher] request scheduled delay_ms=80 method={method:?} target={}", if target { "zh" } else { "en" });
+                debug!("[ime_switcher] request scheduled delay_ms=80 method={method:?} target={} source={} app={}",
+                    if target { "zh" } else { "en" },
+                    if remembered_state.is_some() { "per-exe-memory" } else { "default/match" },
+                    ctx.exe.as_deref().unwrap_or("?"));
             }
         }
         if state_known {
@@ -894,7 +907,7 @@ impl DetectorWorker {
         self.caret_overlay.set_visible(should_caret);
         self.fresh_caret_pos = if should_cache_caret_position(cfg.caret.enable, cfg.text_popup.enable) { editable_pos } else { None };
         self.caret_focus_generation = focus_generation;
-        if !popup_state_known(state_known, cfg.autoswitch.method == SwitchMethod::Ime && self.ime_detector.is_pending_readback(), caps, editable_pos.is_some()) {
+        if !popup_state_known(state_known, cfg.autoswitch.method == SwitchMethod::Ime && self.ime_detector.is_pending_readback(), caps, popup_pos.is_some()) {
             self.popup_overlay.set_visible(false);
             self.diagnostics_overlay.pump_messages();
             return;
@@ -935,7 +948,7 @@ impl DetectorWorker {
                 self.popup_deadline = None;
                 self.popup_signature = None;
             }
-            if let Some((x, y, h)) = editable_pos {
+            if let Some((x, y, h)) = popup_pos {
                 if popup_signature_changed(self.popup_signature.as_ref(), signature.0, &signature.1) {
                     self.popup_signature = Some(signature.clone());
                     self.popup_deadline = Some(Instant::now() + Duration::from_millis(cfg.text_popup.duration_ms));
@@ -1030,6 +1043,13 @@ fn popup_state_known(language_known: bool, pending_readback: bool, caps: bool, h
     caps || has_caret || (language_known && !pending_readback)
 }
 
+fn switch_context_matches(method: SwitchMethod, expected: &ForegroundSnapshot, current: &ForegroundSnapshot) -> bool {
+    match method {
+        SwitchMethod::Ime => ime_switcher::same_foreground_context(expected, current),
+        SwitchMethod::Nova => ime_switcher::same_app_context(expected, current),
+    }
+}
+
 fn should_remember_app_state(
     already_remembered: bool,
     auto_enabled: bool,
@@ -1081,9 +1101,9 @@ fn caret_probe_args<'a>(
     const ALMA_FAST: [DetectionSource; 5] = [
         DetectionSource::GuiInfo,
         DetectionSource::MsaaCaret,
-        DetectionSource::ImeComp,
         DetectionSource::UiaSelection,
         DetectionSource::UiaEmptyEdit,
+        DetectionSource::ImeComp,
     ];
     const CHROME_FAST: [DetectionSource; 2] = [
         DetectionSource::GuiInfo,
@@ -1254,8 +1274,9 @@ mod popup_signature_tests {
         };
         let (methods, allowed) = super::caret_probe_args(&cfg, Some(&snap("ALMA.EXE")));
         assert!(allowed);
-        assert_eq!(methods[2], crate::caret_detector::DetectionSource::ImeComp);
-        assert_eq!(methods[3], crate::caret_detector::DetectionSource::UiaSelection);
+        assert_eq!(methods[2], crate::caret_detector::DetectionSource::UiaSelection);
+        assert_eq!(methods[3], crate::caret_detector::DetectionSource::UiaEmptyEdit);
+        assert_eq!(methods[4], crate::caret_detector::DetectionSource::ImeComp);
 
         cfg.ime_comp.exclude.push("alma.exe".into());
         let (methods, allowed) = super::caret_probe_args(&cfg, Some(&snap("alma.exe")));

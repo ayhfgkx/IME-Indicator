@@ -81,11 +81,12 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 ### 3. 输入语言、CapsLock 与自动切换（`ime_detector.rs` / `ime_switcher.rs`）
 
 - **语言探测两层解耦**：先由 `GetKeyboardLayout` + `GetLocaleInfoW(LOCALE_SISO639LANGNAME)` 取 ISO 639-1 语言码（`ImeTracker` 缓存布局并做连续超时防抖）；对中日韩（`zh`/`ja`/`ko`）等 IME 布局再经 `ImmGetDefaultIMEWnd` + `WM_IME_CONTROL`（`IMC_GETOPENSTATUS` / `IMC_GETCONVERSIONMODE`）以 `IME_CMODE_NATIVE` 区分原生输入态与英文态（英文态统一归为 `en`）。`open==0` 默认判英文以兼容微信假镜像；但若 open 持续为 0 期间观测到 NATIVE 位翻转（小狼毫类 IME），则转为按 `conv` 判定，直到 open 恢复为 1 或切换窗口/布局后重置。
-- **自动切换规则**：`[autoswitch] default_state` 只允许 `zh` / `en`，默认 `zh`；空 `match` 表示所有前台程序使用默认状态，命中 `match` 的程序使用相反状态。按前台 exe、输入布局或规则代数变化触发一次，不按 `100ms` 轮询反复覆盖手动切换。自动写入仅针对中文主语言布局 `0x004`；英文布局保持英文，日/韩等其他布局不改写。
+- **自动切换规则**：`[autoswitch] default_state` 只允许 `zh` / `en`，默认 `zh`；空 `match` 表示所有前台 exe 使用默认状态，命中 `match` 的程序使用相反状态。同一 exe 的多个 HWND/线程按一个应用处理；按 exe、输入布局或规则代数变化触发一次，不按轮询反复覆盖手动切换。自动写入仅针对中文主语言布局 `0x004`；英文布局保持英文，日/韩等其他布局不改写。
 - **切换方式（`[autoswitch] method`）**：
   - `"ime"`（默认）：通用 IME 路径，按目标调用 `WM_IME_CONTROL`；请求发送后状态保持未知，直到第一次新鲜 WM readback，并记录实际不匹配。
-  - `"nova"`：使用 `nova_control` 官方 bounded named-pipe API 操作 Nova active/last session 的 Rime `ascii_mode`。自动切换目标来自 per-exe 记忆或 default/match；焦点稳定后直接 SET，不等待 active/last GET。首次应用在 SET 回包前保持未知，避免把上一应用的 ID 0 状态显示成当前态。SET 回包是唯一确认来源；None/error 最多重试一次，不从 WM 镜像或 `open == 0` 推断英文，不回退到 WM。有效但不匹配时显示实际状态，不再重写。每次 I/O timeout 为 180ms。GET/SET 回包按顶层窗口/布局代数校验，同一应用内子控件焦点变化不丢弃回包。
-  - 两种方式共用同一自动切换决策和 80ms 稳定焦点 pending；同一窗口内焦点代数变化会重新计时 80ms。若 Caps Lock 开启，发送中英写入前先单独发送一次 CapsLock 解除大写；若无法关闭，则取消本次中英写入。
+  - `"nova"`：使用 `nova_control` 官方 bounded named-pipe API 操作 Nova active/last session 的 Rime `ascii_mode`。自动切换目标来自 per-exe 记忆或 default/match；焦点稳定后直接 SET，不等待 active/last GET。首次应用在 SET 回包前保持未知，避免把上一应用的 ID 0 状态显示成当前态。SET 回包是唯一确认来源；None/error 最多重试一次，不从 WM 镜像或 `open == 0` 推断英文，不回退到 WM。有效但不匹配时显示实际状态，不再重写。每次 I/O timeout 为 180ms；空闲状态变化以 100ms 间隔 GET 核对。Nova 回包按 exe、输入语言/布局和配置代数校验，同一 exe 的窗口/线程变化不丢弃。
+  - 两种方式共用同一自动切换决策和 80ms 稳定焦点 pending；子控件焦点代数变化不重新计时。Nova pending 按 exe/布局验证，`ime` pending 仍要求原前台窗口稳定。若 Caps Lock 开启，发送中英写入前先单独发送一次 CapsLock 解除大写；若无法关闭，则取消本次中英写入。
+  - 文字浮窗优先用真实 caret 坐标；无 caret 时用非只读 UIA Edit/Document 的控件矩形作为 popup anchor。Caret dot 仍只用真实 caret 位置。
   - `DetectorWorker` 按小写 exe 在进程内记忆已知状态；切换 `ime`/`nova` 时必须清空旧方法记忆，让新方法首轮按 `default_state/match` 决策。
 
 ### 4. 配置与多屏 DPI

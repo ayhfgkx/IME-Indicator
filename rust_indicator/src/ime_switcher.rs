@@ -18,7 +18,7 @@ const CHINESE_PRIMARY_LANG: u16 = 0x004;
 
 /// 每次前台程序、输入布局或规则配置变化时只决策一次。
 pub struct AutoSwitcher {
-    last_key: Option<(String, usize, u32, usize, u16, u64)>,
+    last_key: Option<(String, usize, u16, u64)>,
     covered_focus: bool,
 }
 
@@ -52,8 +52,8 @@ impl AutoSwitcher {
 
 fn target_is_native(default_is_zh: bool, matched: bool) -> bool { default_is_zh ^ matched }
 
-fn switch_key(ctx: &ForegroundSnapshot, hkl: usize, rule_generation: u64) -> Option<(String, usize, u32, usize, u16, u64)> {
-    Some((ctx.exe.as_ref()?.to_lowercase(), ctx.fore.0 as usize, ctx.tid, hkl, ctx.langid, rule_generation))
+fn switch_key(ctx: &ForegroundSnapshot, hkl: usize, rule_generation: u64) -> Option<(String, usize, u16, u64)> {
+    Some((ctx.exe.as_ref()?.to_lowercase(), hkl, ctx.langid, rule_generation))
 }
 
 pub fn supports_chinese_layout(primary_lang: u16) -> bool { primary_lang == CHINESE_PRIMARY_LANG }
@@ -74,6 +74,15 @@ pub fn same_foreground_context(expected: &ForegroundSnapshot, current: &Foregrou
         && expected.langid == current.langid
         && expected.primary_lang == current.primary_lang
         && expected.elevated == current.elevated
+}
+
+/// Nova mode is per executable; another top-level window or thread in that app keeps the same target.
+pub fn same_app_context(expected: &ForegroundSnapshot, current: &ForegroundSnapshot) -> bool {
+    expected.exe.as_deref().zip(current.exe.as_deref()).is_some_and(|(left, right)| {
+        left.eq_ignore_ascii_case(right)
+            && expected.langid == current.langid
+            && expected.primary_lang == current.primary_lang
+    })
 }
 
 /// Turn Caps Lock off before an automatic Chinese/English switch. No other key is injected.
@@ -125,7 +134,7 @@ pub fn apply_generic_ime(ctx: &ForegroundSnapshot, native: bool) -> SwitchOutcom
 
 #[cfg(test)]
 mod tests {
-    use super::{native_conversion_mode, same_foreground_context, supports_chinese_layout, switch_key, target_is_native, AutoSwitcher};
+    use super::{native_conversion_mode, same_app_context, same_foreground_context, supports_chinese_layout, switch_key, target_is_native, AutoSwitcher};
     use crate::win_ctx::ForegroundSnapshot;
     use windows::Win32::Foundation::HWND;
 
@@ -153,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn nova_pending_context_ignores_child_focus_but_tracks_top_window() {
+    fn generic_context_ignores_child_focus_but_tracks_top_window() {
         let mut expected = snapshot("qq.exe", 0x004);
         expected.fore = HWND(10usize as *mut _);
         expected.tid = 11;
@@ -164,6 +173,22 @@ mod tests {
         assert!(same_foreground_context(&expected, &current));
         current.fore = HWND(12usize as *mut _);
         assert!(!same_foreground_context(&expected, &current));
+    }
+
+    #[test]
+    fn nova_context_is_scoped_to_exe_and_input_language() {
+        let mut expected = snapshot("Alma.exe", 0x004);
+        expected.fore = HWND(10usize as *mut _);
+        expected.tid = 11;
+        let mut current = snapshot("alma.EXE", 0x004);
+        current.fore = HWND(12usize as *mut _);
+        current.tid = 13;
+        assert!(same_app_context(&expected, &current));
+        current.exe = Some("editor.exe".into());
+        assert!(!same_app_context(&expected, &current));
+        current.exe = Some("alma.exe".into());
+        current.langid = 0x0804;
+        assert!(!same_app_context(&expected, &current));
     }
 
     #[test]
@@ -191,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn window_and_editable_entry_trigger_without_polling_override() {
+    fn same_exe_windows_do_not_repeat_decisions_but_new_exes_do() {
         let mut state = AutoSwitcher::new();
         let mut app = snapshot("chrome.exe", 0x004);
         let first = HWND(1usize as *mut _);
@@ -200,11 +225,13 @@ mod tests {
         assert!(state.update(Some(&app), true, false, true, 1, 0, None, 0).is_some());
         assert!(state.update(Some(&app), true, false, true, 1, 0, Some(first), 0).is_some());
         assert!(state.update(Some(&app), true, false, true, 1, 0, Some(first), 0).is_none());
-        // 一次探测失败不应把同一输入框误当成新焦点。
+        // A missed caret sample and a different input control stay within the same exe.
         assert!(state.update(Some(&app), true, false, true, 1, 0, None, 0).is_none());
-        assert!(state.update(Some(&app), true, false, true, 1, 0, Some(first), 0).is_none());
         assert!(state.update(Some(&app), true, false, true, 1, 0, Some(second), 0).is_none());
         app.fore = HWND(11usize as *mut _);
+        app.tid = 44;
+        assert!(state.update(Some(&app), true, false, true, 1, 0, Some(second), 0).is_none());
+        app.exe = Some("editor.exe".into());
         assert!(state.update(Some(&app), true, false, true, 1, 0, Some(second), 0).is_some());
         assert!(state.update(Some(&app), true, false, true, 2, 0, Some(second), 0).is_some());
     }
@@ -227,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_generation_does_not_repeat_decision_but_foreground_change_does() {
+    fn focus_and_window_changes_in_same_exe_do_not_repeat_decision() {
         let mut state = AutoSwitcher::new();
         let mut app = snapshot("editor.exe", 4);
         app.fore = HWND(10usize as *mut _);
@@ -236,7 +263,10 @@ mod tests {
         app.ime_focus_hwnd = HWND(22usize as *mut _);
         assert!(state.update(Some(&app), true, false, true, 1, 11, Some(HWND(21usize as *mut _)), 0).is_none());
         app.fore = HWND(11usize as *mut _);
-        assert!(state.update(Some(&app), true, false, true, 1, 12, Some(HWND(22usize as *mut _)), 0).is_some());
+        app.tid = 12;
+        assert!(state.update(Some(&app), true, false, true, 1, 12, Some(HWND(22usize as *mut _)), 0).is_none());
+        app.exe = Some("other.exe".into());
+        assert!(state.update(Some(&app), true, false, true, 1, 13, Some(HWND(22usize as *mut _)), 0).is_some());
     }
 
     #[test]

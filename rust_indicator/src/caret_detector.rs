@@ -84,6 +84,8 @@ impl DetectionSource {
 #[derive(Debug, Clone, Copy)]
 pub struct CaretProbe {
     pub pos: Option<CaretPos>,
+    /// Usable for the text status popup when no precise insertion caret is exposed.
+    pub popup_anchor: Option<CaretPos>,
     pub source: DetectionSource,
     pub readonly_doc: bool,
     pub held: bool,
@@ -99,7 +101,10 @@ impl CaretProbe {
     /// 保持坐标可继续绘制，但不是新进入编辑焦点的证据。
     /// 普通按钮等非编辑控件也有 `focus_hwnd`，不能仅凭窗口焦点判定为输入框。
     pub fn editable_focus(&self) -> Option<HWND> {
-        self.editable_pos().filter(|_| !self.held).and(self.focus_hwnd)
+        (self.editable_pos().is_some() || self.popup_anchor.is_some())
+            .then_some(self.focus_hwnd)
+            .flatten()
+            .filter(|_| !self.held)
     }
 }
 
@@ -191,6 +196,7 @@ impl CaretDetector {
             self.last_gui_hold = None;
             return CaretProbe {
                 pos: None,
+                popup_anchor: None,
                 source: DetectionSource::None,
                 readonly_doc: false,
                 held: false,
@@ -228,6 +234,7 @@ impl CaretDetector {
                     && self.is_focused_readonly_document(&mut cached_focus);
                 return CaretProbe {
                     pos: Some(pos),
+                    popup_anchor: (!readonly_doc).then_some(pos),
                     source: method,
                     readonly_doc,
                     held: false,
@@ -240,6 +247,7 @@ impl CaretDetector {
         if let Some(pos) = self.hold_gui_caret(snap, &mut cached_focus) {
             return CaretProbe {
                 pos: Some(pos),
+                popup_anchor: Some(pos),
                 source: DetectionSource::GuiInfo,
                 readonly_doc: false,
                 held: true,
@@ -247,8 +255,14 @@ impl CaretDetector {
             };
         }
 
+        let popup_anchor = if cached_focus.is_some() {
+            self.get_popup_anchor_via_uia_edit(snap, &mut cached_focus)
+        } else {
+            None
+        };
         CaretProbe {
             pos: None,
+            popup_anchor,
             source: DetectionSource::None,
             readonly_doc: false,
             held: false,
@@ -589,6 +603,34 @@ impl CaretDetector {
         }
     }
 
+    /// 文字浮窗定位兜底：可编辑 UIA Edit/Document 即使没有插入符，也用控件内起始位置锚定。
+    fn get_popup_anchor_via_uia_edit(
+        &self,
+        snap: &ForegroundSnapshot,
+        cache: &mut Option<Option<IUIAutomationElement>>,
+    ) -> Option<CaretPos> {
+        use windows::Win32::UI::Accessibility::{UIA_DocumentControlTypeId, UIA_EditControlTypeId};
+
+        let focused = self.focused_element(cache)?;
+        unsafe {
+            let ctype = focused.CurrentControlType().ok()?;
+            if ctype != UIA_EditControlTypeId && ctype != UIA_DocumentControlTypeId {
+                return None;
+            }
+            if element_is_readonly(focused, true) {
+                return None;
+            }
+            let rect = focused.CurrentBoundingRectangle().ok()?;
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return None;
+            }
+            let scale = crate::dpi::monitor_dpi(rect.left, rect.top) as f32 / 96.0;
+            let pad = (8.0 * scale).round() as i32;
+            let height = font_height(snap.focus_hwnd).unwrap_or(20).max(1);
+            Some((rect.left.saturating_add(pad), rect.top.saturating_add(pad), height))
+        }
+    }
+
     /// 注入路（ime_comp）：进程内 IME 组合/候选窗位置
     fn get_pos_via_ime_comp(&mut self, snap: &ForegroundSnapshot, allowed: bool) -> Option<CaretPos> {
         let hwnd = snap.focus_hwnd;
@@ -767,6 +809,7 @@ mod editable_focus_tests {
         let focus = HWND::default();
         let probe = CaretProbe {
             pos: None,
+            popup_anchor: None,
             source: DetectionSource::None,
             readonly_doc: false,
             held: false,
@@ -780,6 +823,7 @@ mod editable_focus_tests {
         let focus = HWND::default();
         let probe = CaretProbe {
             pos: Some((10, 20, 18)),
+            popup_anchor: Some((10, 20, 18)),
             source: DetectionSource::GuiInfo,
             readonly_doc: false,
             held: false,
@@ -792,10 +836,26 @@ mod editable_focus_tests {
     }
 
     #[test]
+    fn popup_anchor_exposes_empty_edit_focus_without_a_caret() {
+        let focus = HWND(7usize as *mut _);
+        let probe = CaretProbe {
+            pos: None,
+            popup_anchor: Some((40, 80, 20)),
+            source: DetectionSource::None,
+            readonly_doc: false,
+            held: false,
+            focus_hwnd: Some(focus),
+        };
+        assert_eq!(probe.editable_pos(), None);
+        assert_eq!(probe.editable_focus(), Some(focus));
+    }
+
+    #[test]
     fn readonly_document_is_not_an_editable_focus() {
         let focus = HWND::default();
         let probe = CaretProbe {
             pos: Some((10, 20, 18)),
+            popup_anchor: None,
             source: DetectionSource::UiaSelection,
             readonly_doc: true,
             held: false,
