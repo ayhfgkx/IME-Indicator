@@ -474,21 +474,6 @@ impl DetectorWorker {
         }
     }
 
-    fn ensure_caps_for_set(&mut self, app: &str, now: Instant) -> bool {
-        if self.caps_off_confirmed_until.as_ref().is_some_and(|(cached_app, expires)| {
-            caps_confirmation_reusable(cached_app, *expires, app, now)
-        }) {
-            return true;
-        }
-        let confirmed = ime_switcher::ensure_caps_lock_off();
-        if confirmed {
-            self.caps_off_confirmed_until = Some((app.to_string(), now + Duration::from_millis(500)));
-        } else {
-            self.caps_off_confirmed_until = None;
-        }
-        confirmed
-    }
-
     /// 检查配置版本号并在变更时热刷新 caret 悬浮窗样式
     fn sync_config(&mut self) {
         let old_repeat_on_focus = self.watcher.cfg.text_popup.repeat_on_focus;
@@ -787,9 +772,7 @@ impl DetectorWorker {
         let mut caps_transition_failed = false;
         if caps_transition_changed {
             self.last_caps_app = app_key.clone();
-            if let Some(key) = app_key.as_ref()
-                && !ime_switcher::ensure_caps_lock_off()
-            {
+            if app_key.is_some() && !ime_switcher::ensure_caps_lock_off() {
                 self.caps_off_confirmed_until = None;
                 caps_transition_failed = true;
                 self.caps_failed_generation = app_key.clone().map(|key| (key, self.watcher.last_gen));
@@ -831,7 +814,7 @@ impl DetectorWorker {
                         debug!("[nova] SET abandoned after queue remained unavailable for 2s");
                     } else if self.nova_busy {
                         self.pending_switch = Some(pending);
-                    } else if !self.ensure_caps_for_set(pending.snapshot.exe.as_deref().unwrap_or(""), Instant::now()) {
+                    } else if !ensure_caps_for_set(&mut self.caps_off_confirmed_until, pending.snapshot.exe.as_deref().unwrap_or(""), Instant::now()) {
                         caps = caps_lock_on();
                         due_switch_outcome = Some((pending.method, pending.target, SwitchOutcome::CapsLockStillOn));
                     } else {
@@ -861,7 +844,7 @@ impl DetectorWorker {
                         SwitchOutcome::CancelledBeforeSend
                     } else if pending.snapshot.default_ime_wnd() == HWND::default() {
                         SwitchOutcome::UnavailableBeforeSend
-                    } else if self.ensure_caps_for_set(pending.snapshot.exe.as_deref().unwrap_or(""), Instant::now()) {
+                    } else if ensure_caps_for_set(&mut self.caps_off_confirmed_until, pending.snapshot.exe.as_deref().unwrap_or(""), Instant::now()) {
                         caps = caps_lock_on();
                         ime_switcher::apply_generic_ime(&pending.snapshot, pending.target)
                     } else {
@@ -1330,6 +1313,21 @@ fn switch_context_matches(method: SwitchMethod, expected: &ForegroundSnapshot, c
 
 fn caps_confirmation_reusable(cached_app: &str, expires: Instant, app: &str, now: Instant) -> bool {
     cached_app == app && now <= expires
+}
+
+fn ensure_caps_for_set(cache: &mut Option<(String, Instant)>, app: &str, now: Instant) -> bool {
+    if cache.as_ref().is_some_and(|(cached_app, expires)| {
+        caps_confirmation_reusable(cached_app, *expires, app, now)
+    }) {
+        return true;
+    }
+    let confirmed = ime_switcher::ensure_caps_lock_off();
+    if confirmed {
+        *cache = Some((app.to_string(), now + Duration::from_millis(500)));
+    } else {
+        *cache = None;
+    }
+    confirmed
 }
 
 fn nova_broadcast_can_be_attributed(
