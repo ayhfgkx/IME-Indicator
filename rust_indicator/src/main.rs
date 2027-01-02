@@ -1166,12 +1166,11 @@ fn caret_probe_args<'a>(
         DetectionSource::ImeComp,
         DetectionSource::UiaEmptyEdit,
     ];
-    const ALMA_FAST: [DetectionSource; 5] = [
+    const ALMA_FAST: [DetectionSource; 4] = [
         DetectionSource::GuiInfo,
         DetectionSource::MsaaCaret,
-        DetectionSource::UiaSelection,
-        DetectionSource::UiaEmptyEdit,
         DetectionSource::ImeComp,
+        DetectionSource::UiaEmptyEdit,
     ];
     const CHROME_FAST: [DetectionSource; 2] = [
         DetectionSource::GuiInfo,
@@ -1342,9 +1341,9 @@ mod popup_signature_tests {
         };
         let (methods, allowed) = super::caret_probe_args(&cfg, Some(&snap("ALMA.EXE")));
         assert!(allowed);
-        assert_eq!(methods[2], crate::caret_detector::DetectionSource::UiaSelection);
+        assert_eq!(methods[2], crate::caret_detector::DetectionSource::ImeComp);
         assert_eq!(methods[3], crate::caret_detector::DetectionSource::UiaEmptyEdit);
-        assert_eq!(methods[4], crate::caret_detector::DetectionSource::ImeComp);
+        assert!(!methods.contains(&crate::caret_detector::DetectionSource::UiaSelection));
 
         cfg.ime_comp.exclude.push("alma.exe".into());
         let (methods, allowed) = super::caret_probe_args(&cfg, Some(&snap("alma.exe")));
