@@ -297,9 +297,24 @@ struct NovaCache {
 struct PendingNovaBroadcast {
     seq: u64,
     generation: u64,
+    focus_generation: u64,
     due: Instant,
     mode: NovaMode,
     automatic: bool,
+    eligible_for_memory: bool,
+}
+
+#[derive(Clone, Copy)]
+struct NovaAutoSetMarker {
+    generation: u64,
+    target: NovaMode,
+    expires: Instant,
+}
+
+impl NovaAutoSetMarker {
+    fn matches(&self, generation: u64, mode: NovaMode, now: Instant) -> bool {
+        self.generation == generation && self.target == mode && now <= self.expires
+    }
 }
 
 #[derive(Default)]
@@ -375,7 +390,10 @@ struct DetectorWorker {
     nova_broadcast_floor: u64,
     nova_broadcast_seen: bool,
     nova_broadcast_pending: Option<PendingNovaBroadcast>,
-    nova_auto_broadcast_until: Option<(u64, Instant)>,
+    nova_auto_broadcast: Option<NovaAutoSetMarker>,
+    last_caps_app: Option<String>,
+    caps_failed_generation: Option<(String, u64)>,
+    caps_off_confirmed_until: Option<(String, Instant)>,
     nova_correction_gate: NovaCorrectionGate,
     app_states: HashMap<String, (bool, Instant)>,
     observed_app_states: HashMap<String, (bool, u64)>,
@@ -444,13 +462,31 @@ impl DetectorWorker {
             nova_broadcast_floor: 0,
             nova_broadcast_seen: false,
             nova_broadcast_pending: None,
-            nova_auto_broadcast_until: None,
+            nova_auto_broadcast: None,
+            last_caps_app: None,
+            caps_failed_generation: None,
+            caps_off_confirmed_until: None,
             nova_correction_gate: NovaCorrectionGate::default(),
             app_states: HashMap::new(),
             observed_app_states: HashMap::new(),
             auto_set_expected: None,
             visited_apps: HashSet::new(),
         }
+    }
+
+    fn ensure_caps_for_set(&mut self, app: &str, now: Instant) -> bool {
+        if self.caps_off_confirmed_until.as_ref().is_some_and(|(cached_app, expires)| {
+            caps_confirmation_reusable(cached_app, *expires, app, now)
+        }) {
+            return true;
+        }
+        let confirmed = ime_switcher::ensure_caps_lock_off();
+        if confirmed {
+            self.caps_off_confirmed_until = Some((app.to_string(), now + Duration::from_millis(500)));
+        } else {
+            self.caps_off_confirmed_until = None;
+        }
+        confirmed
     }
 
     /// 检查配置版本号并在变更时热刷新 caret 悬浮窗样式
@@ -482,7 +518,7 @@ impl DetectorWorker {
             self.nova_set_context = None;
             self.nova_broadcast_seen = false;
             self.nova_broadcast_pending = None;
-            self.nova_auto_broadcast_until = None;
+            self.nova_auto_broadcast = None;
             self.nova_correction_gate = NovaCorrectionGate::default();
             self.ime_detector = ImeDetector::new();
             self.pending_switch = None;
@@ -544,6 +580,7 @@ impl DetectorWorker {
         let focus_generation = self.monitor.focus_generation();
         let snap = ForegroundSnapshot::capture();
         let app_key = snap.as_ref().and_then(|ctx| ctx.exe.as_deref()).map(str::to_lowercase);
+        let caps_transition_changed = self.last_caps_app.as_ref() != app_key.as_ref();
         let foreground_id = snap.as_ref().map_or(0, |ctx| ctx.fore.0 as isize);
         let foreground_changed = foreground_id != self.popup_foreground;
         if foreground_changed {
@@ -636,15 +673,26 @@ impl DetectorWorker {
                 match broadcast_mode {
                     1 | 2 => {
                         let mode = if broadcast_mode == 1 { NovaMode::Chinese } else { NovaMode::English };
+                        let received_at = Instant::now();
+                        let automatic = self.nova_auto_broadcast
+                            .is_some_and(|marker| marker.matches(nova_generation, mode, received_at));
+                        if automatic {
+                            self.nova_auto_broadcast = None;
+                        }
+                        let stable_at_receive = !foreground_changed
+                            && !caps_transition_changed
+                            && focus_generation == self.caret_focus_generation
+                            && self.pending_switch.is_none()
+                            && self.nova_set_context.is_none();
                         self.nova_broadcast_pending = Some(PendingNovaBroadcast {
                             seq: broadcast_seq,
                             generation: nova_generation,
-                            due: Instant::now() + Duration::from_millis(100),
+                            focus_generation,
+                            due: received_at + Duration::from_millis(100),
                             mode,
-                            automatic: self.nova_auto_broadcast_until.is_some_and(|(generation, expires)|
-                                generation == nova_generation && Instant::now() <= expires),
+                            automatic,
+                            eligible_for_memory: stable_at_receive,
                         });
-                        self.nova_auto_broadcast_until = None;
                         debug!("[nova] global mode broadcast queued for stability mode={mode:?} delay_ms=100");
                     }
                     _ => {
@@ -659,9 +707,20 @@ impl DetectorWorker {
         }
         let latest_broadcast_seq = self.shared.nova_broadcast_seq.load(Ordering::Acquire);
         if is_nova && let Some(pending) = self.nova_broadcast_pending {
-            if pending.generation != nova_generation {
+            let attribution_stable = nova_broadcast_can_be_attributed(
+                pending.eligible_for_memory,
+                pending.generation == nova_generation,
+                pending.focus_generation == focus_generation,
+                self.pending_switch.is_none() && self.nova_set_context.is_none(),
+            );
+            if !attribution_stable && pending.eligible_for_memory
+                || pending.generation != nova_generation
+                || pending.focus_generation != focus_generation
+                || self.pending_switch.is_some()
+                || self.nova_set_context.is_some()
+            {
                 self.nova_broadcast_pending = None;
-                debug!("[nova] discarded delayed global mode broadcast after app/layout change");
+                debug!("[nova] discarded delayed global mode broadcast after app/layout/focus or pending operation change");
             } else if pending.seq == latest_broadcast_seq && Instant::now() >= pending.due {
                 self.nova_broadcast_pending = None;
                 let timestamp = Instant::now();
@@ -672,7 +731,7 @@ impl DetectorWorker {
                 self.current_lang = nova_mode_lang(mode);
                 self.ime_state_unconfirmed = false;
                 self.ime_detail = format!("Nova global mode broadcast：{mode:?}");
-                if let Some(key) = app_key.as_ref() {
+                if pending.eligible_for_memory && let Some(key) = app_key.as_ref() {
                     if observe_nova_broadcast(
                         &mut self.observed_app_states, &mut self.app_states, key,
                         mode == NovaMode::Chinese, nova_generation, timestamp, memory_ttl,
@@ -725,10 +784,35 @@ impl DetectorWorker {
             },
         };
         let mut caps = caps_lock_on();
+        let mut caps_transition_failed = false;
+        if caps_transition_changed {
+            self.last_caps_app = app_key.clone();
+            if let Some(key) = app_key.as_ref()
+                && !ime_switcher::ensure_caps_lock_off()
+            {
+                self.caps_off_confirmed_until = None;
+                caps_transition_failed = true;
+                self.caps_failed_generation = app_key.clone().map(|key| (key, self.watcher.last_gen));
+                caps = caps_lock_on();
+                self.pending_switch = None;
+                log::error!("[ime_switcher] Caps Lock clear failed on foreground executable change; mode SET cancelled");
+            } else if let Some(key) = app_key.as_ref() {
+                self.caps_failed_generation = None;
+                self.caps_off_confirmed_until = Some((key.clone(), Instant::now() + Duration::from_millis(500)));
+                caps = caps_lock_on();
+            } else {
+                self.caps_off_confirmed_until = None;
+                self.caps_failed_generation = None;
+            }
+        }
+        let caps_generation_blocked = app_key.as_ref().is_some_and(|key| {
+            self.caps_failed_generation.as_ref()
+                .is_some_and(|(failed_key, generation)| failed_key == key && *generation == self.watcher.last_gen)
+        });
         let mut due_switch_outcome = None;
         if let Some(pending) = self.pending_switch.take() {
             let live_snap = ForegroundSnapshot::capture();
-            let context_valid = cfg.autoswitch.method == pending.method && auto
+            let context_valid = !caps_generation_blocked && cfg.autoswitch.method == pending.method && auto
                 && pending.config_generation == self.watcher.last_gen
                 && live_snap.as_ref().is_some_and(|current| {
                     switch_context_matches(pending.method, &pending.snapshot, current)
@@ -747,7 +831,7 @@ impl DetectorWorker {
                         debug!("[nova] SET abandoned after queue remained unavailable for 2s");
                     } else if self.nova_busy {
                         self.pending_switch = Some(pending);
-                    } else if !ime_switcher::ensure_caps_lock_off() {
+                    } else if !self.ensure_caps_for_set(pending.snapshot.exe.as_deref().unwrap_or(""), Instant::now()) {
                         caps = caps_lock_on();
                         due_switch_outcome = Some((pending.method, pending.target, SwitchOutcome::CapsLockStillOn));
                     } else {
@@ -756,7 +840,11 @@ impl DetectorWorker {
                         if self.nova.submit(self.nova_request_id, nova_generation, self.monitor.focus_generation(),
                             NovaOperation::Set { target: if pending.target { NovaMode::Chinese } else { NovaMode::English } }) {
                             self.nova_busy = true;
-                            self.nova_auto_broadcast_until = Some((nova_generation, Instant::now() + Duration::from_secs(2)));
+                            self.nova_auto_broadcast = Some(NovaAutoSetMarker {
+                                generation: nova_generation,
+                                target: if pending.target { NovaMode::Chinese } else { NovaMode::English },
+                                expires: Instant::now() + Duration::from_secs(2),
+                            });
                             self.nova_cache = None;
                             self.nova_last_get = None;
                             self.ime_state_unconfirmed = true;
@@ -773,7 +861,7 @@ impl DetectorWorker {
                         SwitchOutcome::CancelledBeforeSend
                     } else if pending.snapshot.default_ime_wnd() == HWND::default() {
                         SwitchOutcome::UnavailableBeforeSend
-                    } else if ime_switcher::ensure_caps_lock_off() {
+                    } else if self.ensure_caps_for_set(pending.snapshot.exe.as_deref().unwrap_or(""), Instant::now()) {
                         caps = caps_lock_on();
                         ime_switcher::apply_generic_ime(&pending.snapshot, pending.target)
                     } else {
@@ -1005,7 +1093,7 @@ impl DetectorWorker {
         let mut decision_scheduled = false;
         if let Some((rule_target, ctx)) = post_decision {
             let target = remembered_state.unwrap_or(rule_target);
-            let still_current = ForegroundSnapshot::capture().as_ref()
+            let still_current = !caps_transition_failed && !caps_generation_blocked && ForegroundSnapshot::capture().as_ref()
                 .is_some_and(|current| switch_context_matches(cfg.autoswitch.method, ctx, current));
             if !still_current {
                 debug!("[ime_switcher] foreground changed; decision cancelled");
@@ -1035,7 +1123,7 @@ impl DetectorWorker {
                     ctx.exe.as_deref().unwrap_or("?"));
             }
         }
-        if cfg.autoswitch.method == SwitchMethod::Nova && auto && !decision_scheduled
+        if cfg.autoswitch.method == SwitchMethod::Nova && auto && !caps_transition_failed && !caps_generation_blocked && !decision_scheduled
             && self.pending_switch.is_none() && !self.nova_busy
             && let Some(context) = snap.as_ref()
             && ime_switcher::supports_chinese_layout(context.primary_lang)
@@ -1238,6 +1326,19 @@ fn switch_context_matches(method: SwitchMethod, expected: &ForegroundSnapshot, c
         SwitchMethod::Ime => ime_switcher::same_foreground_context(expected, current),
         SwitchMethod::Nova => ime_switcher::same_app_context(expected, current),
     }
+}
+
+fn caps_confirmation_reusable(cached_app: &str, expires: Instant, app: &str, now: Instant) -> bool {
+    cached_app == app && now <= expires
+}
+
+fn nova_broadcast_can_be_attributed(
+    stable_at_receive: bool,
+    same_generation: bool,
+    same_focus_generation: bool,
+    no_pending_operation: bool,
+) -> bool {
+    stable_at_receive && same_generation && same_focus_generation && no_pending_operation
 }
 
 fn observe_nova_broadcast(
@@ -1469,7 +1570,7 @@ fn set_dpi_awareness() {
 
 #[cfg(test)]
 mod popup_signature_tests {
-    use super::{nova_mode_lang, observe_nova_broadcast, popup_focus_entered, popup_label, popup_signature_changed, popup_state_known, should_cache_caret_position, remembered_app_state, snapshots_match, NovaCorrectionGate};
+    use super::{caps_confirmation_reusable, nova_broadcast_can_be_attributed, nova_mode_lang, observe_nova_broadcast, popup_focus_entered, popup_label, popup_signature_changed, popup_state_known, should_cache_caret_position, remembered_app_state, snapshots_match, NovaAutoSetMarker, NovaCorrectionGate};
     use crate::ime_detector::LangCode;
     use crate::ime_switcher::nova_control::NovaMode;
     use crate::win_ctx::ForegroundSnapshot;
@@ -1481,6 +1582,40 @@ mod popup_signature_tests {
             focus_hwnd: HWND(3usize as *mut _), gui_info_ok: false, raw_focus_hwnd: HWND::default(), caret_hwnd: HWND::default(), active_hwnd: HWND::default(), ime_focus_hwnd: HWND(3usize as *mut _),
             langid: 4, primary_lang: 4,
         }
+    }
+
+    #[test]
+    fn caps_off_confirmation_is_reused_only_for_same_app_inside_short_window() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let expires = now + Duration::from_millis(500);
+        assert!(caps_confirmation_reusable("editor.exe", expires, "editor.exe", now));
+        assert!(!caps_confirmation_reusable("editor.exe", expires, "other.exe", now));
+        assert!(!caps_confirmation_reusable("editor.exe", expires, "editor.exe", expires + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn nova_auto_broadcast_marker_requires_matching_generation_target_and_window() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let marker = NovaAutoSetMarker {
+            generation: 9,
+            target: NovaMode::Chinese,
+            expires: now + Duration::from_secs(2),
+        };
+        assert!(marker.matches(9, NovaMode::Chinese, now));
+        assert!(!marker.matches(9, NovaMode::English, now));
+        assert!(!marker.matches(10, NovaMode::Chinese, now));
+        assert!(!marker.matches(9, NovaMode::Chinese, now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn nova_broadcast_memory_requires_stability_at_receive_and_confirmation() {
+        assert!(nova_broadcast_can_be_attributed(true, true, true, true));
+        assert!(!nova_broadcast_can_be_attributed(false, true, true, true));
+        assert!(!nova_broadcast_can_be_attributed(true, false, true, true));
+        assert!(!nova_broadcast_can_be_attributed(true, true, false, true));
+        assert!(!nova_broadcast_can_be_attributed(true, true, true, false));
     }
 
     #[test]
